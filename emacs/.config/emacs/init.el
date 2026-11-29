@@ -3783,17 +3783,21 @@ with ::#custom-id they become [[#custom-id][Heading]]."
   (evil-org-retain-visual-state-on-shift t)
   (evil-org-use-additional-insert t)
   :init
+  (setf (alist-get 'file org-link-frame-setup) #'find-file) ;; Make <return> open in current window
   (defun my/org-shift-return ()
-    ;; Use embark-act for citar links, otherwise, use org-open-at-point-global
-    (interactive)
-    (let* ((ctx (org-element-context))
-           (type (org-element-type ctx)))
-      (if (memq type '(citation citation-reference))
-          (embark-act)
-        (let ((inhibit-message t))
-          ;; Open link without losing focus of window
-          (update_i3_focus_window_config)
-          (org-open-at-point-global)))))
+  "Use embark-act for citar links, otherwise open the link in another window."
+  (interactive)
+  (let* ((ctx (org-element-context))
+         (type (org-element-type ctx)))
+    (if (memq type '(citation citation-reference))
+        (embark-act)
+      (let ((inhibit-message t)
+            (org-link-frame-setup
+             (cons '(file . find-file-other-window)
+                   (assq-delete-all 'file (copy-alist org-link-frame-setup)))))
+        ;; Open link without losing focus of window
+        (update_i3_focus_window_config)
+        (org-open-at-point-global)))))
 
   (defun my/org-new-item-below (&optional checkbox)
     "Insert a new list item after the whole current item (and its children).
