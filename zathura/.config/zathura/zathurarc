@@ -20,6 +20,13 @@ map ys exec '/home/yasser/.config/zathura/handle_document yank_section "$FILE" "
 # Yank link in the document to clipboard
 map yl feedkeys c
 
+# References
+map <C-r> exec '/home/yasser/.config/zathura/ref-panel --lookup "$FILE"'
+map <A-q> exec '/home/yasser/.config/zathura/ref-panel --do toggle'
+map <A-n> exec '/home/yasser/.config/zathura/ref-panel --do next'
+map <A-p> exec '/home/yasser/.config/zathura/ref-panel --do prev'
+map <A-o> exec '/home/yasser/.config/zathura/ref-panel --do libkey'
+
 # Highlight lines after
 map <C-h> exec '/home/yasser/.config/zathura/handle_document add "$FILE" "$PAGE" 1'
 map <A-1> exec '/home/yasser/.config/zathura/handle_document add "$FILE" "$PAGE" 1'

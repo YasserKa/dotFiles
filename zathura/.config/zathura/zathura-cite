@@ -1,0 +1,622 @@
+#!/usr/bin/env python3
+"""
+zathura-cite <pdf> <selection>: work out which reference a selection in zathura
+refers to and print it as JSON. Called by `ref-panel --lookup`; not meant to be bound
+directly.
+
+Data comes from your pipeline:
+  ~/.config/Zotero/storage/<key>/<file>.pdf
+  ~/.cache/papers_references/<key>/{paper.tei.xml, grobid_meta.json, references_enriched.json}
+
+Resolution, in order:
+  1. geometry  find the selection on the page and intersect it with grobid_meta.json
+               (refBibs = bibliography entries, refMarkers = in-text citations)
+  2. text      parse the selection: 12, [3-5, 9], [Smi20], (Smith, 2019; Jones & Lee 2020a) ...
+  3. fuzzy     match against the raw reference strings or a DOI (selections in the bibliography)
+
+Exit status: 0 match (JSON on stdout), 2 no match, 3 no GROBID data for this PDF.
+Requires: PyMuPDF, gdbus.
+"""
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+from dataclasses import dataclass, field
+from difflib import SequenceMatcher
+from pathlib import Path
+import xml.etree.ElementTree as ET
+
+import fitz  # PyMuPDF
+
+CACHE = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "zathura-cite"
+REFS_DIR = Path.home() / ".cache" / "papers_references"
+T = "{http://www.tei-c.org/ns/1.0}"
+XML_ID = "{http://www.w3.org/XML/1998/namespace}id"
+SEARCH_FLAGS = fitz.TEXT_DEHYPHENATE | fitz.TEXT_PRESERVE_WHITESPACE | fitz.TEXT_MEDIABOX_CLIP
+
+
+# ---------------------------------------------------------------- helpers
+
+def fold(s):
+    s = unicodedata.normalize("NFKD", s or "")
+    return "".join(c for c in s if not unicodedata.combining(c)).lower()
+
+
+def norm_ws(s):
+    return re.sub(r"\s+", " ", s or "").strip()
+
+
+def text_of(el):
+    return norm_ws("".join(el.itertext())) if el is not None else ""
+
+
+def similarity(a, b):
+    """Share of the shorter string covered by runs of 3+ matching characters
+    (scattered single letters don't count, so random text doesn't match)."""
+    if len(a) > len(b):
+        a, b = b, a
+    blocks = SequenceMatcher(None, a, b, autojunk=False).get_matching_blocks()
+    return sum(bl.size for bl in blocks if bl.size >= 3) / max(len(a), 1)
+
+
+@dataclass
+class Box:
+    page: int  # 0-based
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+
+    def as_list(self):
+        return [self.page + 1, round(self.x0, 1), round(self.y0, 1), round(self.x1, 1), round(self.y1, 1)]
+
+
+def overlap(a, b):
+    """Intersection area over the smaller box's area."""
+    if a.page != b.page:
+        return 0.0
+    ix = max(0.0, min(a.x1, b.x1) - max(a.x0, b.x0))
+    iy = max(0.0, min(a.y1, b.y1) - max(a.y0, b.y0))
+    small = min((a.x1 - a.x0) * (a.y1 - a.y0), (b.x1 - b.x0) * (b.y1 - b.y0)) or 1.0
+    return ix * iy / small
+
+
+def covers(h, m, frac=0.7):
+    """Selection box h covers most of marker m horizontally and touches it vertically.
+    Keeps a selected '3' from matching the marker for superscript '13'."""
+    if h.page != m.page or min(h.y1, m.y1) <= max(h.y0, m.y0):
+        return False
+    return min(h.x1, m.x1) - max(h.x0, m.x0) >= frac * (m.x1 - m.x0)
+
+
+# ---------------------------------------------------------------- your GROBID data
+
+@dataclass
+class Ref:
+    id: str
+    index: int
+    label: str | None
+    authors: list          # surnames
+    full_authors: list     # "Surname, Forenames"
+    year: str | None
+    title: str
+    venue: str
+    doi: str | None
+    raw: str
+    boxes: list = field(default_factory=list)
+    years: set = field(default_factory=set)          # GROBID year + enriched year
+    alt_surnames: list = field(default_factory=list)  # from references_enriched.json
+    url: str | None = None
+    enriched: dict = field(default_factory=dict)
+
+    @property
+    def surnames(self):
+        return self.authors + self.alt_surnames
+
+    def public(self):
+        skip = ("boxes", "full_authors", "years", "alt_surnames")
+        d = {k: v for k, v in self.__dict__.items() if k not in skip}
+        d["authors"] = self.full_authors or self.authors
+        d["page"] = self.boxes[0].page + 1 if self.boxes else None
+        d["bib_boxes"] = [b.as_list() for b in self.boxes]
+        return d
+
+
+@dataclass
+class Cite:
+    target: str
+    boxes: list
+
+
+def parse_tei(path):
+    refs = []
+    back = ET.parse(path).getroot().find(f".//{T}back")
+    for i, b in enumerate(back.iter(f"{T}biblStruct") if back is not None else []):
+        analytic, monogr = b.find(f"{T}analytic"), b.find(f"{T}monogr")
+        src = analytic if analytic is not None and analytic.find(f"{T}author") is not None else monogr
+        surnames, full = [], []
+        for a in (src.findall(f"{T}author") if src is not None else []):
+            sur = text_of(a.find(f".//{T}surname"))
+            if not sur:
+                continue
+            fore = " ".join(text_of(f) for f in a.iter(f"{T}forename"))
+            surnames.append(sur)
+            full.append(f"{sur}, {fore}" if fore else sur)
+        title = text_of(analytic.find(f"{T}title")) if analytic is not None else ""
+        mtitle = text_of(monogr.find(f"{T}title")) if monogr is not None else ""
+        venue = mtitle if title else ""
+        title = title or mtitle
+        year = None
+        date = b.find(f".//{T}imprint/{T}date")
+        if date is not None:
+            m = re.search(r"\d{4}", date.get("when") or text_of(date))
+            year = m.group() if m else None
+        raw = text_of(b.find(f"{T}note[@type='raw_reference']"))
+        if not year:
+            m = re.search(r"\b(1[5-9]\d\d|20\d\d)\b", raw)
+            year = m.group() if m else None
+        m = re.match(r"\s*\[([\w+.\-]+)\]|\s*(\d+)[.)]?\s", raw)
+        label = (m.group(1) or m.group(2)) if m else None
+        doi = text_of(b.find(f".//{T}idno[@type='DOI']")) or None
+        refs.append(Ref(b.get(XML_ID, f"b{i}"), i, label, surnames, full, year, title,
+                        venue, doi, raw, years={year} if year else set()))
+    return refs
+
+
+def meta_box(d):
+    return Box(int(d["p"]) - 1, float(d["x"]), float(d["y"]),
+               float(d["x"]) + float(d["w"]), float(d["y"]) + float(d["h"]))
+
+
+def apply_meta(refs, path):
+    """grobid_meta.json: refBibs = bibliography rects, refMarkers = in-text citation rects."""
+    if not path.exists():
+        return []
+    meta = json.loads(path.read_text())
+    by_id = {r.id: r for r in refs}
+    for rb in meta.get("refBibs", []):
+        r = by_id.get(rb.get("id"))
+        if r is not None:
+            r.boxes = [meta_box(p) for p in rb.get("pos", [])]
+            r.url = rb.get("url")
+    return [Cite(mk["id"], [meta_box(mk)]) for mk in meta.get("refMarkers", []) if mk.get("id")]
+
+
+def apply_enriched(refs, path):
+    if not path.exists():
+        return
+    by_id = {r.id: r for r in refs}
+    for e in json.loads(path.read_text()):
+        r = by_id.get(e.get("id"))
+        if r is None:
+            continue
+        r.enriched = e
+        known = {fold(a) for a in r.authors}
+        for name in e.get("authors") or []:
+            sur = name.split()[-1] if name.split() else ""
+            if sur and fold(sur) not in known:
+                r.alt_surnames.append(sur)
+        if e.get("year"):
+            r.years.add(str(e["year"]))
+
+
+def load_paper(pdf):
+    """~/.config/Zotero/storage/<key>/paper.pdf -> ~/.cache/papers_references/<key>/"""
+    d = REFS_DIR / pdf.resolve().parent.name
+    if not (d / "paper.tei.xml").exists():
+        return None
+    refs = parse_tei(d / "paper.tei.xml")
+    cites = apply_meta(refs, d / "grobid_meta.json")
+    apply_enriched(refs, d / "references_enriched.json")
+    return refs, cites
+
+
+# ---------------------------------------------------------------- zathura (D-Bus)
+
+def gdbus(*args):
+    if not shutil.which("gdbus"):
+        return None
+    r = subprocess.run(["gdbus", "call", "--session", *args], capture_output=True, text=True, timeout=3)
+    return r.stdout if r.returncode == 0 else None
+
+
+def zprop(name, prop):
+    return gdbus("--dest", name, "--object-path", "/org/pwmt/zathura", "--method",
+                 "org.freedesktop.DBus.Properties.Get", "org.pwmt.zathura", prop)
+
+
+def find_zathura(pdf):
+    """The zathura that ran us via :exec (an ancestor), else one showing this PDF."""
+    names = gdbus("--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus",
+                  "--method", "org.freedesktop.DBus.ListNames") or ""
+    pids = re.findall(r"org\.pwmt\.zathura\.PID-(\d+)", names)
+    ancestors, pid = set(), os.getpid()
+    for _ in range(6):
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+        except Exception:
+            break
+        ancestors.add(str(pid))
+    for p in sorted(pids, key=lambda p: p not in ancestors):
+        name = f"org.pwmt.zathura.PID-{p}"
+        if p in ancestors:
+            return name
+        m = re.search(r"'(.*)'", zprop(name, "filename") or "")
+        if m and Path(m.group(1)).resolve() == pdf.resolve():
+            return name
+    return None
+
+
+def current_page(name):
+    m = re.search(r"uint32 (\d+)", (zprop(name, "pagenumber") or "") if name else "")
+    return int(m.group(1)) if m else None  # 0-based
+
+
+# ---------------------------------------------------------------- locating & parsing
+
+def locate(doc, text, page_hint):
+    """Find where the selected text sits; current page first, then neighbours."""
+    q = norm_ws(unicodedata.normalize("NFKC", text))
+    if not q:
+        return []
+    order = [p for p in (page_hint, (page_hint or 0) + 1, (page_hint or 0) - 1)
+             if p is not None and 0 <= p < len(doc)] if page_hint is not None else []
+    order += [p for p in range(len(doc)) if p not in order]
+    probes = [q] if len(q) <= 80 else [q[:40], q[-40:]]
+    for pno in order:
+        hits = [Box(pno, r.x0, r.y0, r.x1, r.y1)
+                for probe in probes for r in doc[pno].search_for(probe, flags=SEARCH_FLAGS)]
+        if hits:
+            return hits
+    return []
+
+
+YEAR_RE = re.compile(r"\b(1[5-9]\d\d|20\d\d)([a-z]?)\b|\b(n\.\s?d\.|in press|forthcoming)", re.I)
+STOP = {"see", "cf", "eg", "ie", "and", "et", "al", "also", "for", "in", "however", "the",
+        "as", "by", "following", "recently", "but", "while", "although", "this", "these",
+        "our", "we", "both", "unlike", "like", "with"}
+LOCATOR = re.compile(r"(p|pp|ch|chap|sec|fig|eq|thm|table|lemma)\b\.?\s*[\dIVX]", re.I)
+
+
+def parse_labels(sel):
+    """'[3-5, 9]', '12', '¹²', '[Smi20; Lee21]' -> list of label strings, or None."""
+    s = unicodedata.normalize("NFKC", sel)
+    s = re.sub(r"^[\s\[(]+|[\s\])\.,;:]+$", "", norm_ws(s))
+    keys = []
+    for tok in (t.strip() for t in re.split(r"[,;]", s)):
+        if not tok or LOCATOR.match(tok):
+            continue
+        m = re.fullmatch(r"(\d+)\s*[-–—]\s*(\d+)", tok)
+        if m:
+            a, b = int(m[1]), int(m[2])
+            if not 0 < b - a < 200:
+                return None
+            keys += [str(n) for n in range(a, b + 1)]
+        elif re.fullmatch(r"\d+|[A-Za-z][\w+.\-]*\d\d[a-z]?|[A-Z]{2,}\+?\d*", tok):
+            keys.append(tok)
+        else:
+            return None
+    return keys or None
+
+
+def parse_author_year(sel):
+    """'(Smith, 2019; Jones & Lee 2020a)', 'Smith et al. (2020)', 'Smith 2019, 2020'."""
+    s = unicodedata.normalize("NFKC", sel)
+    out, names, pos = [], [], 0
+    for m in YEAR_RE.finditer(s):
+        seg, pos = s[pos:m.start()], m.end()
+        new = [w for w in re.findall(r"[^\W\d_][\w'’\-]*", seg)
+               if w[0].isupper() and len(w) > 1 and fold(w).strip(".") not in STOP]
+        if new:
+            names = new
+        if names:
+            out.append({"names": names, "year": m[1], "suffix": (m[2] or "").lower()})
+    return out
+
+
+AUTHOR_YEAR_RE = re.compile(
+    r"\([^()]{0,80}?\b[A-Z][\w'’\-]+[^()]{0,40}?\b(19|20)\d\d[a-z]?\b[^()]{0,80}\)"  # (Smith, 2019; ...)
+    r"|\b[A-Z][\w'’\-]+(?: et al\.?| and [A-Z][\w'’\-]+| & [A-Z][\w'’\-]+)? \((19|20)\d\d[a-z]?\)")  # Smith (2019)
+
+
+def detect_style(doc, refs, cites, index, sample=15):
+    """numeric | author-year | unknown.
+    1. the text under GROBID's citation markers: '3', '[12]' -> numeric, 'Smith, 2020' -> author-year
+    2. GROBID often links few or no markers, so then the PDF itself: [n] groups -> numeric,
+       (Smith, 2019) / Smith et al. (2019) -> author-year, many superscript numbers -> numeric
+    3. labels in the raw references"""
+    votes = {"numeric": 0, "author-year": 0}
+    for c in cites[:sample]:
+        b = c.boxes[0]
+        if 0 <= b.page < len(doc):
+            t = doc[b.page].get_textbox(fitz.Rect(b.x0 - 1, b.y0 - 1, b.x1 + 1, b.y1 + 1))
+            if YEAR_RE.search(t):
+                votes["author-year"] += 1
+            elif parse_labels(t):
+                votes["numeric"] += 1
+    if any(votes.values()):
+        return max(votes, key=votes.get)
+    if len({k for k in index["bracket"] if k.isdigit()}) >= 3:
+        return "numeric"
+    if sum(len(AUTHOR_YEAR_RE.findall(doc[p].get_text())) for p in range(len(doc))) >= 3:
+        return "author-year"
+    if len({k for k in index["sup"] if k.isdigit()}) >= 5:
+        return "numeric"
+    if any(r.label and r.label.isdigit() for r in refs):
+        return "numeric"
+    return "unknown"
+
+
+# ---------------------------------------------------------------- resolving
+
+class Resolver:
+    def __init__(self, refs, cites, doc, index):
+        self.refs, self.cites, self.index = refs, cites, index
+        self.style = detect_style(doc, refs, cites, index)  # numeric | author-year | unknown
+        self.by_id = {r.id: r for r in refs}
+        self.labels = {r.label: r for r in refs if r.label}
+        self.bib_zones = bibliography_zones([b for r in refs for b in r.boxes])
+
+    def in_bibliography(self, b):
+        cx, cy = (b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2
+        return any(z.page == b.page and z.x0 <= cx <= z.x1 and z.y0 <= cy <= z.y1 for z in self.bib_zones)
+
+    def geometry(self, hits):
+        """-> ('reference'|'citation'|None, refs)"""
+        votes = {}
+        for h in hits:
+            for r in self.refs:
+                if any(overlap(h, b) > 0.5 for b in r.boxes):
+                    votes[r.id] = votes.get(r.id, 0) + 1
+        if votes:
+            return "reference", [self.by_id[i] for i in sorted(votes, key=votes.get, reverse=True)]
+        found = []
+        for h in hits:
+            for c in self.cites:
+                r = self.by_id.get(c.target)
+                if r and r not in found and any(covers(h, b) for b in c.boxes):
+                    found.append(r)
+        return ("citation", found) if found else (None, [])
+
+    def label(self, sel):
+        keys = parse_labels(sel)
+        if not keys:
+            return []
+        out = []
+        for k in keys:
+            r = self.labels.get(k)
+            if r is None and k.isdigit():  # no usable label: assume list order
+                i = int(k) - 1
+                r = self.refs[i] if 0 <= i < len(self.refs) else None
+            if r is None:
+                return []
+            out.append(r)
+        return out
+
+    def author_year(self, sel):
+        out = []
+        for c in parse_author_year(sel):
+            names = [fold(n) for n in c["names"]]
+            cands = []
+            for r in self.refs:
+                if c["year"] and c["year"] not in r.years and c["year"] not in r.raw:
+                    continue
+                sur = [fold(a) for a in r.surnames]
+                head = fold(r.raw.split(c["year"])[0] if c["year"] else r.raw[:150])
+                hits = sum(any(n == s or n in s.split() or (len(n) > 3 and n in s) for s in sur)
+                           or (len(n) > 2 and re.search(rf"\b{re.escape(n)}\b", head) is not None)
+                           for n in names)
+                if hits:
+                    first = bool(sur) and any(n in sur[0] for n in names)
+                    cands.append((hits, first, r))
+            if not cands:
+                continue
+            cands.sort(key=lambda x: (-x[0], -x[1], x[2].index))
+            top = [r for h, f, r in cands if (h, f) == cands[0][:2]]
+            if len(top) > 1 and c["suffix"]:
+                i = ord(c["suffix"]) - ord("a")
+                top = [top[i]] if i < len(top) else top
+            out += [r for r in top if r not in out]
+        return out
+
+    def fuzzy(self, sel, pool=None):
+        doi = re.search(r"10\.\d{4,9}/\S+", sel)
+        if doi:
+            d = fold(doi.group().rstrip(".,;)]"))
+            for r in self.refs:
+                if r.doi and fold(r.doi) == d:
+                    return [r]
+        q = fold(norm_ws(sel))
+        if len(q) < 12:
+            return []
+        scored = sorted(((similarity(q, fold(r.raw or f"{' '.join(r.authors)} {r.year} {r.title}")), r)
+                         for r in (pool or self.refs)), key=lambda x: -x[0])
+        if scored and scored[0][0] >= 0.75 and (len(scored) == 1 or scored[0][0] - scored[1][0] > 0.05):
+            return [scored[0][1]]
+        return []
+
+    def resolve(self, doc, sel, page_hint):
+        hits = locate(doc, sel, page_hint)
+        long_sel = len(norm_ws(sel)) > 50
+        if not long_sel:
+            # "[2]" matches both the in-text citation and the bibliography label;
+            # if the short string also occurs outside the bibliography, assume a citation
+            bib = [b for r in self.refs for b in r.boxes]
+            body = [h for h in hits if not any(overlap(h, b) > 0.5 for b in bib)]
+            if body:
+                hits = body
+        kind, geo = self.geometry(hits)
+
+        if kind == "reference":
+            if len(geo) > 1:  # selection spans/matches several entries: let text decide
+                geo = self.fuzzy(sel, geo) or geo[:1]
+            return dict(kind="reference", method="grobid-coords", refs=geo)
+
+        text, method = [], None
+        if not long_sel:
+            for method, fn in (("label", self.label), ("author-year", self.author_year)):
+                text = fn(sel)
+                if text:
+                    break
+
+        if kind == "citation":
+            if text and {r.id for r in text} != {r.id for r in geo}:
+                winner = text if method == "label" else geo
+                loser = geo if winner is text else text
+                return dict(kind="citation", method=f"conflict:{'text' if winner is text else 'grobid'}",
+                            refs=winner, alternatives=loser)
+            return dict(kind="citation", method="grobid-coords" + ("+text" if text else ""), refs=geo)
+        if text:
+            return dict(kind="citation", method=method, refs=text)
+
+        fz = self.fuzzy(sel)
+        if fz:
+            return dict(kind="reference", method="fuzzy", refs=fz)
+        if long_sel:  # maybe it was a long in-text citation after all
+            for method, fn in (("label", self.label), ("author-year", self.author_year)):
+                text = fn(sel)
+                if text:
+                    return dict(kind="citation", method=method, refs=text)
+        return None
+
+    def citing_boxes(self, doc, ref):
+        """Where in the text is `ref` cited? GROBID markers, then the label index
+        (superscripts and [..] groups, ranges expanded), then surname+year for author-year papers.
+        Nothing inside the bibliography counts."""
+        boxes = [b for c in self.cites if c.target == ref.id for b in c.boxes if not self.in_bibliography(b)]
+
+        def new(bx):
+            return not self.in_bibliography(bx) and not any(overlap(bx, b) > 0.3 for b in boxes)
+
+        # Your raw references have their "[n]" stripped, so fall back to list position
+        # (b11 -> 12). Never in author-year papers: "#1 = superscript 1" would pick up
+        # affiliation footnotes; and only [n] (not superscripts) when the style is unclear.
+        label = ref.label or (str(ref.index + 1) if self.style != "author-year" else None)
+        if label:
+            kinds = ("bracket", "sup") if self.style == "numeric" or ref.label else ("bracket",)
+            for kind in kinds:
+                for bx in self.index[kind].get(label, []):
+                    if new(bx):
+                        boxes.append(bx)
+        name = ref.surnames[0] if ref.surnames else None
+        if name and ref.years and self.style != "numeric":
+            for p in range(len(doc)):
+                page = doc[p]
+                for r in page.search_for(name, flags=SEARCH_FLAGS):
+                    window = fitz.Rect(r.x0, r.y0 - 1, min(r.x1 + 170, page.rect.x1), r.y1 + 1)
+                    bx = Box(p, r.x0, r.y0, r.x1, r.y1)
+                    if any(y in page.get_textbox(window) for y in ref.years) and new(bx):
+                        boxes.append(bx)
+        return sorted(boxes, key=lambda b: (b.page, b.y0, b.x0))
+
+
+def bibliography_zones(boxes, label_margin=30, gap=4):
+    """The bibliography as regions, one per page column, from its first entry's line to its last.
+    Covers what GROBID's per-entry rectangles miss: [n] / n. labels just left of an entry,
+    entries without rectangles between others, the space between entries."""
+    zones = []
+    for page in {b.page for b in boxes}:
+        cols = []  # cluster by left edge; continuation lines sit ~10pt right of the first line
+        for b in sorted((b for b in boxes if b.page == page), key=lambda b: b.x0):
+            if cols and b.x0 - cols[-1][0].x0 < 40:
+                cols[-1].append(b)
+            else:
+                cols.append([b])
+        for col in cols:
+            zones.append(Box(page, min(b.x0 for b in col) - label_margin, min(b.y0 for b in col) - gap,
+                             max(b.x1 for b in col) + gap, max(b.y1 for b in col) + gap))
+    return zones
+
+
+FRONT_END = re.compile(r"^\s*(abstract|summary|(1|i)\.?\s+introduction|introduction)\b", re.I)
+
+
+def build_label_index(doc):
+    """One pass over the document -> {"sup": label -> boxes, "bracket": label -> boxes}.
+    Superscripts in the title/author block of page 1 (above Abstract/Introduction)
+    are affiliation footnotes and are skipped."""
+    idx = {"sup": {}, "bracket": {}}
+    for p in range(len(doc)):
+        page = doc[p]
+        lines = [line for blk in page.get_text("dict", flags=SEARCH_FLAGS)["blocks"]
+                 for line in blk.get("lines", [])]
+        front_end = -1.0
+        if p == 0:
+            heads = [line["bbox"][1] for line in lines
+                     if FRONT_END.match("".join(sp["text"] for sp in line["spans"]))]
+            front_end = min(heads) if heads else -1.0
+        for line in lines:
+            spans = [sp for sp in line["spans"] if sp["text"].strip()]
+            if not spans:
+                continue
+            body = max(sp["size"] for sp in spans)
+            if line["bbox"][1] >= front_end:
+                for sp in spans:
+                    if sp["flags"] & 1 or sp["size"] < 0.8 * body:
+                        for k in parse_labels(sp["text"].strip()) or []:
+                            idx["sup"].setdefault(k, []).append(Box(p, *sp["bbox"]))
+            text = "".join(sp["text"] for sp in line["spans"])
+            for g in {m.group(0) for m in re.finditer(r"\[[^\[\]]{1,60}\]", text)}:
+                keys = parse_labels(g)
+                if not keys:
+                    continue
+                rects = page.search_for(g, clip=fitz.Rect(line["bbox"]), flags=SEARCH_FLAGS)
+                for k in keys:
+                    idx["bracket"].setdefault(k, []).extend(Box(p, r.x0, r.y0, r.x1, r.y1) for r in rects)
+    return idx
+
+
+def label_index(doc):
+    """Cached per PDF (path + mtime) under ~/.cache/zathura-cite."""
+    src = Path(doc.name).resolve()
+    f = CACHE / f"{hashlib.sha1(f'{src}:{src.stat().st_mtime_ns}:v2'.encode()).hexdigest()}.labels.json"
+    try:
+        data = json.loads(f.read_text())
+        return {kind: {k: [Box(*b) for b in v] for k, v in d.items()} for kind, d in data.items()}
+    except (OSError, ValueError):
+        pass
+    idx = build_label_index(doc)
+    try:
+        CACHE.mkdir(parents=True, exist_ok=True)
+        f.write_text(json.dumps({kind: {k: [[b.page, b.x0, b.y0, b.x1, b.y1] for b in v] for k, v in d.items()}
+                                 for kind, d in idx.items()}))
+    except OSError:
+        pass
+    return idx
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    if len(sys.argv) != 3:
+        sys.exit("usage: zathura-cite <pdf> <selection>")
+    pdf, sel = Path(sys.argv[1]).expanduser(), sys.argv[2]
+    loaded = load_paper(pdf)
+    if loaded is None:
+        print(f"no GROBID data in {REFS_DIR / pdf.resolve().parent.name}", file=sys.stderr)
+        return 3
+    refs, cites = loaded
+    zname = find_zathura(pdf)
+    doc = fitz.open(pdf)
+    res = Resolver(refs, cites, doc, label_index(doc))
+    result = res.resolve(doc, sel, current_page(zname))
+    if not result:
+        print(f"no match for “{norm_ws(sel)[:80]}”", file=sys.stderr)
+        return 2
+    out = {"kind": result["kind"], "method": result["method"], "style": res.style,
+           "selection": norm_ws(sel), "file": str(pdf.resolve()), "zathura": zname,
+           "refs": [r.public() for r in result["refs"]],
+           "alternatives": [r.public() for r in result.get("alternatives", [])],
+           "cited_at_by_ref": {r.id: [b.as_list() for b in res.citing_boxes(doc, r)]
+                               for r in result["refs"]}}
+    print(json.dumps(out, ensure_ascii=False))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

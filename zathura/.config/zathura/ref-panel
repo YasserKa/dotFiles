@@ -1,0 +1,675 @@
+#!/usr/bin/env python3
+"""
+ref-panel: a sidecar terminal on sway showing the enriched info for the reference you
+selected in zathura. Keep it next to zathura-cite (it runs that for the lookup).
+
+  ref-panel --lookup $FILE    C-r: look up the selection and show it; the same selection
+                              again hides / shows the panel (instant, no lookup)
+  ref-panel --do ACTION       act from zathura without focusing the panel:
+                              next prev bib ref url libkey viewer toggle close
+  ref-panel --serve           the panel itself (spawned automatically)
+  ref-panel --card --id b3 --meta references_enriched.json [--grobid-meta grobid_meta.json]
+            [--mark-file /tmp/paper_reference_fzf_state.json]
+                              print one reference card, for your fzf --preview
+
+Panel keys: n/p next/previous citation in the text, b bibliography entry, Tab next reference
+(for [3-5]), o url, Alt-o LibKey, v your fzf viewer, j/k/Space/PgUp/PgDn scroll, q hide, Q quit.
+
+The panel opens on the monitor next to the one you're reading on (middle -> right,
+right -> middle, left -> middle; one monitor -> right edge) and hides in the scratchpad.
+
+Settings: environment variables, or KEY=value lines in ~/.config/ref-panel/config
+(sway-launched zathura doesn't see your shell rc):
+  REF_PANEL_VIEWER   your fzf viewer (key v), run as: <viewer> <pdf> <zathura-bus> <ref id>
+  REF_PANEL_TERM     terminal command setting app_id ref-panel (default: $TERMINAL or
+                     the first of foot/kitty/alacritty/wezterm)
+  REF_PANEL_NOFOCUS  command run before jumping zathura so it can't take focus (default:
+                     $XDG_CONFIG_HOME/i3/set_i3_focus_on_window_activation_configuration none 1)
+  REF_PANEL_SIZE     "W,H" percent of the target monitor (default 45,85; 38,60 with one monitor)
+
+Requires: sway, gdbus, pyperclip (+ wl-clipboard).
+"""
+
+import argparse
+import json
+import os
+import re
+import select
+import shutil
+import signal
+import subprocess
+import sys
+import textwrap
+import time
+import unicodedata
+from difflib import SequenceMatcher
+from pathlib import Path
+
+RUN = Path(os.environ.get("XDG_RUNTIME_DIR") or "/tmp") / "ref-panel"
+STATE, PIDFILE = RUN / "state.json", RUN / "pid"
+CONFIG = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "ref-panel" / "config"
+MARK = "ref-panel"
+SCRATCH = "__i3"  # sway keeps the scratchpad on this pseudo-output
+
+C = {"title": "\033[1;36m", "auth": "\033[1;33m", "pages": "\033[1;35m", "meta": "\033[1;32m",
+     "warn": "\033[1;31m", "dim": "\033[2m", "hl": "\033[1;7;35m", "end": "\033[0m"}
+
+TERMINALS = {  # each sets the app_id/class to "ref-panel" so sway can float and place it
+    "foot": ["foot", "--app-id", "ref-panel"],
+    "kitty": ["kitty", "--class", "ref-panel"],
+    "alacritty": ["alacritty", "--class", "ref-panel", "-e"],
+    "wezterm": ["wezterm", "start", "--class", "ref-panel", "--"],
+}
+
+KEYS = {"n": "next", "p": "prev", "b": "bib", "\t": "ref", "o": "url", "\x1bo": "libkey", "v": "viewer"}
+FOOTER = "n/p cite  b bib  ⇥ ref  o url  A-o libkey  v viewer  j/k scroll  q hide  Q quit"
+
+
+def load_config():
+    """KEY=value lines; real environment variables win."""
+    try:
+        for line in CONFIG.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            v = os.path.expanduser(os.path.expandvars(v.strip().strip("'\"")))
+            os.environ.setdefault(k.strip().removeprefix("export ").strip(), v)
+    except OSError:
+        pass
+
+
+def log(msg):
+    """Debug trail in $XDG_RUNTIME_DIR/ref-panel/log (last 200 lines)."""
+    try:
+        RUN.mkdir(parents=True, exist_ok=True)
+        f = RUN / "log"
+        lines = f.read_text().splitlines()[-200:] if f.exists() else []
+        lines.append(f"{time.strftime('%H:%M:%S')} [{os.getpid()}] {msg}")
+        f.write_text("\n".join(lines) + "\n")
+    except OSError:
+        pass
+
+
+STATUS = {"msg": "", "until": 0.0}
+
+
+def status(msg, secs=4.0):
+    """Say why something did nothing: in the panel's footer, or as a notification
+    when not running inside the panel (C-r, --do)."""
+    STATUS.update(msg=msg, until=time.time() + secs)
+    log(f"status: {msg}")
+    if not os.environ.get("REF_PANEL_SERVING") and shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "ref-panel", "ref-panel", msg])
+
+
+# ---------------------------------------------------------------- state
+
+def load_state():
+    try:
+        return json.loads(STATE.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def save_state(s):
+    RUN.mkdir(parents=True, exist_ok=True)
+    tmp = STATE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(s, ensure_ascii=False))
+    tmp.replace(STATE)
+
+
+def panel_pid():
+    try:
+        pid = int(PIDFILE.read_text())
+        os.kill(pid, 0)
+        return pid
+    except (OSError, ValueError):
+        return None
+
+
+def current(s):
+    refs = (s or {}).get("refs") or []
+    return refs[s.get("cur", 0) % len(refs)] if refs else None
+
+
+def doi_of(ref):
+    e = ref.get("enriched") or {}
+    return re.sub(r"^https?://(dx\.)?doi\.org/", "", ref.get("doi") or e.get("doi") or "") or None
+
+
+# ---------------------------------------------------------------- zathura
+
+def gdbus(bus, method, *args):
+    """-> error text, or None on success."""
+    if not bus:
+        return "zathura not found on D-Bus (the lookup didn't record which zathura to drive)"
+    if not shutil.which("gdbus"):
+        return "gdbus not installed"
+    r = subprocess.run(["gdbus", "call", "--session", "--dest", bus, "--object-path", "/org/pwmt/zathura",
+                        "--method", f"org.pwmt.zathura.{method}", *map(str, args)], capture_output=True, text=True)
+    if r.returncode or "false" in r.stdout:
+        return (r.stderr.strip() or r.stdout.strip() or f"exit {r.returncode}").splitlines()[-1]
+    return None
+
+
+NOFOCUS_WARNED = [False]
+
+
+def no_focus_cmd():
+    """Your toggle script, run as `<script> none 1` before jumping zathura.
+    REF_PANEL_NOFOCUS (env or config file) overrides; set it to "" to disable."""
+    if "REF_PANEL_NOFOCUS" in os.environ:
+        return os.environ["REF_PANEL_NOFOCUS"].split()
+    name = "set_i3_focus_on_window_activation_configuration"
+    # the panel is started by zathura (i.e. by sway), so a custom XDG_CONFIG_HOME from your
+    # shell rc may be missing here: look in the usual places too
+    dirs = [os.environ.get("XDG_CONFIG_HOME"), Path.home() / ".config"]
+    for d in filter(None, dirs):
+        for sub in ("i3", "sway"):
+            p = Path(d) / sub / name
+            if os.access(p, os.X_OK):
+                return [str(p), "none", "1"]
+    if shutil.which(name):
+        return [shutil.which(name), "none", "1"]
+    if not NOFOCUS_WARNED[0]:
+        NOFOCUS_WARNED[0] = True
+        status(f"focus script not found: set REF_PANEL_NOFOCUS=/path/to/{name} none 1 in {CONFIG}", 8)
+    return []
+
+
+def keep_panel_focus():
+    """Fallback when your focus script isn't available: zathura's HighlightRects raises its
+    window, so take focus back (a few times, since the raise can arrive late)."""
+    import threading
+    for delay in (0.05, 0.2, 0.5):
+        threading.Timer(delay, wm, (f'[con_mark="{MARK}"] focus',)).start()
+
+
+def highlight(s, locs):
+    """Highlight [page(1-based), x0, y0, x1, y1] boxes; zathura jumps to the first one's page.
+    From inside the panel, the panel keeps focus; from a zathura binding (--do), zathura does."""
+    first = locs[0][0]
+    fmt = lambda l: f"{l[1]:.2f}, {l[3]:.2f}, {l[2]:.2f}, {l[4]:.2f}"  # zathura wants (x1, x2, y1, y2)
+    prim = ", ".join(f"({fmt(l)})" for l in locs if l[0] == first)
+    sec = ", ".join(f"(uint32 {int(l[0]) - 1}, {fmt(l)})" for l in locs if l[0] != first)
+    serving = bool(os.environ.get("REF_PANEL_SERVING"))
+    cmd = no_focus_cmd() if serving else []
+    if cmd:
+        # No pipes: your script leaves a background job (the 1 s revert) holding any inherited
+        # pipe open, and waiting on it would let the revert happen before zathura's jump.
+        rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
+        if rc:
+            log(f"focus script {cmd[0]} exited {rc}")
+    err = gdbus(s.get("zathura"), "HighlightRects", int(first) - 1, f"[{prim}]", f"[{sec}]" if sec else "@a(udddd) []")
+    ref = current(s) or {}
+    log(f"highlight {ref.get('id')} style={s.get('style')} p.{first} {locs[0][1:]} bus={s.get('zathura')} "
+        f"-> {err or 'ok'}")
+    if err:
+        status(f"zathura: {err}", 8)
+    if serving and not cmd:
+        keep_panel_focus()  # only without your script: take focus back from zathura
+    return err is None
+
+
+def open_url(url):
+    subprocess.Popen(["xdg-open", url], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+
+
+def act(s, action):
+    ref = current(s)
+    if ref is None:
+        return
+    e = ref.get("enriched") or {}
+    if action in ("next", "prev"):
+        locs = (s.get("cited_at_by_ref") or {}).get(ref["id"]) or []
+        if not locs:
+            status(f"no citation locations found for {ref['id']} (paper style: {s.get('style', '?')})", 6)
+            log(f"next/prev: {ref['id']} has no locations; style={s.get('style')}")
+        else:
+            s["mark"] = (s.get("mark", -1) + (1 if action == "next" else -1)) % len(locs)
+            highlight(s, [locs[s["mark"]]])
+    elif action == "bib":
+        if ref.get("bib_boxes"):
+            highlight(s, ref["bib_boxes"])
+        else:
+            status("no position known for this bibliography entry")
+    elif action == "ref":
+        s["cur"], s["mark"] = s.get("cur", 0) + 1, -1
+    elif action == "url":
+        url = e.get("url") or ref.get("url") or (f"https://doi.org/{doi_of(ref)}" if doi_of(ref) else None)
+        open_url(url) if url else status("no URL or DOI for this reference")
+    elif action == "libkey":
+        open_url(f"https://libkey.io/{doi_of(ref)}") if doi_of(ref) else status("no DOI for LibKey")
+    elif action == "viewer":
+        viewer = os.path.expanduser(os.environ.get("REF_PANEL_VIEWER", ""))
+        if not viewer:
+            status(f"v: set REF_PANEL_VIEWER in {CONFIG}")
+        elif not (os.access(viewer, os.X_OK) or shutil.which(viewer)):
+            status(f"v: viewer not found or not executable: {viewer}")
+        else:
+            # Run it like zathura's :exec does, with no terminal attached, so it opens its own
+            # window instead of running fzf inside the panel.
+            env = {k: v for k, v in os.environ.items() if k != "REF_PANEL_SERVING"}
+            subprocess.Popen([viewer, s["file"], s.get("zathura") or "", ref["id"]],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True, env=env)
+            status("opening the references viewer…", 2)
+    save_state(s)
+
+
+# ---------------------------------------------------------------- rendering
+
+def fold(t):
+    t = unicodedata.normalize("NFKD", t or "")
+    return "".join(c for c in t if not unicodedata.combining(c)).lower()
+
+
+def render(s, width):
+    """The panel: a header line, then the card."""
+    ref = current(s)
+    if ref is None:
+        return [f"{C['dim']}no reference yet; select a citation in zathura and press C-r{C['end']}"]
+    refs = s.get("refs") or []
+    head = f"{C['dim']}{ref['id']}"
+    if len(refs) > 1:
+        head += f"  ·  {s.get('cur', 0) % len(refs) + 1}/{len(refs)} (Tab)"
+    head += f"  ·  {s.get('kind', '')} via {s.get('method', '')}  ·  “{(s.get('selection') or '')[:40]}”{C['end']}"
+    out = [head, ""]
+    if s.get("alternatives"):
+        alt = ", ".join(r["id"] for r in s["alternatives"])
+        out += [f"{C['warn']}GROBID and text disagree; alternative: {alt}{C['end']}", ""]
+    locs = (s.get("cited_at_by_ref") or {}).get(ref["id"]) or []
+    return out + render_card(ref, width, locs, s.get("mark", -1))
+
+
+def render_card(ref, width, locs=(), mark=-1):
+    """One reference's info; shared by the panel and the fzf preview (--card)."""
+    e = ref.get("enriched") or {}
+    w = max(30, width - 1)
+    wrap = lambda text: textwrap.wrap(str(text), w) or [""]
+    out = []
+
+    def section(label, color, text):
+        out.append(f"{C[color]}{label}{C['end']}")
+        out.extend(wrap(text))
+        out.append("")
+
+    section("Title", "title", e.get("title") or ref.get("title") or "N/A")
+    gtitle = ref.get("title")
+    if e.get("title") and gtitle and SequenceMatcher(None, fold(gtitle), fold(e["title"])).ratio() < 0.6:
+        # the enrichment matched a different work (e.g. b1 -> "Smarter Together Workshops", 2026)
+        out[-1:-1] = [f"{C['warn']}⚠ enrichment may be a different work; GROBID title:{C['end']}", *wrap(gtitle)]
+    section("Authors", "auth", ", ".join(e.get("authors") or ref.get("authors") or []) or "N/A")
+    section("Venue", "meta", f"{e.get('venue') or ref.get('venue') or 'N/A'} ({e.get('year') or ref.get('year') or '?'})")
+
+    rows = [("Work type", e.get("work_type")), ("Date", e.get("publication_date") or e.get("year") or ref.get("year"))]
+    if "citations_total" in e:
+        rows.append(("Citations", f"Total: {e.get('citations_total') or 0}  |  "
+                                  f"Influential: {e.get('citations_influential') or 0}"))
+    out += [f"{C['meta']}{k:<11}{C['end']}{v}" for k, v in rows if v] + [""]
+
+    pages = ", ".join(f"{C['hl']}{l[0]}{C['end']}" if i == mark else str(l[0]) for i, l in enumerate(locs)) or "—"
+    bib = f"   {C['dim']}(bibliography p. {ref['page']}){C['end']}" if ref.get("page") else ""
+    out += [f"{C['pages']}Cited on p.{C['end']} {pages}{bib}", ""]
+
+    if e.get("tldr"):
+        section("TL;DR", "auth", e["tldr"])
+    if e.get("abstract"):
+        section("Abstract", "title", e["abstract"])
+    if ref.get("raw"):
+        out.append(f"{C['dim']}As printed:{C['end']}")
+        out += [f"{C['dim']}{l}{C['end']}" for l in wrap(ref["raw"])] + [""]
+    link = doi_of(ref) and f"doi:{doi_of(ref)}" or e.get("url") or ref.get("url")
+    if link:
+        out.append(f"{C['dim']}{link}{C['end']}")
+    return out
+
+
+# ---------------------------------------------------------------- sway
+
+def wm(*args):
+    if not shutil.which("swaymsg"):
+        return None
+    r = subprocess.run(["swaymsg", *args], capture_output=True, text=True)
+    if r.returncode != 0 or '"success": false' in r.stdout:
+        log(f"swaymsg {' '.join(args)[:160]} -> FAILED {r.stdout.strip()[:200]} {r.stderr.strip()[:200]}")
+    return r.stdout if r.returncode == 0 else None
+
+
+def wm_json(kind):
+    try:
+        return json.loads(wm("-t", kind) or "null")
+    except ValueError:
+        return None
+
+
+def install_rules():
+    """New panel windows start in the scratchpad, so they never flash on the wrong monitor;
+    place() then shows and positions them in one command. Added once per sway session."""
+    flag, sock = RUN / "rules-installed", os.environ.get("SWAYSOCK", "")
+    if flag.exists() and flag.read_text() == sock:
+        return
+    ok = True
+    for crit in ('app_id="^ref-panel$"', 'class="^ref-panel$"'):
+        ok &= wm(f"for_window [{crit}] floating enable, mark --add {MARK}, move scratchpad") is not None
+    if ok:
+        RUN.mkdir(parents=True, exist_ok=True)
+        flag.write_text(sock)
+
+
+def walk(tree):
+    """Yield (node, output name) for every container."""
+    stack = [(tree, None)]
+    while stack:
+        n, out = stack.pop()
+        if n.get("type") == "output":
+            out = n.get("name")
+        yield n, out
+        stack += [(c, out) for c in n.get("nodes", []) + n.get("floating_nodes", [])]
+
+
+def panel_pids():
+    """The terminal's pid and the panel's ancestors (whichever process owns the window)."""
+    pids = set()
+    for f in ("termpid", "pid"):
+        try:
+            pids.add(int((RUN / f).read_text()))
+        except (OSError, ValueError):
+            pass
+    pid = panel_pid()
+    for _ in range(4):
+        try:
+            pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
+            pids.add(pid)
+        except (OSError, ValueError, IndexError):
+            break
+    pids.discard(1)
+    return pids
+
+
+def is_panel(n, pids):
+    if n.get("type") not in ("con", "floating_con"):
+        return False
+    wp = n.get("window_properties") or {}
+    return (MARK in (n.get("marks") or []) or "ref-panel" in (wp.get("class"), n.get("app_id"))
+            or (n.get("pid") is not None and n.get("pid") in pids))
+
+
+def find_panel(wait=0.0):
+    """-> (panel node, its output, all nodes); node is None if not found within `wait` s."""
+    deadline, pids = time.time() + wait, panel_pids()
+    while True:
+        nodes = list(walk(wm_json("get_tree") or {}))
+        panel = next(((n, o) for n, o in nodes if is_panel(n, pids)), None)
+        if panel or time.time() >= deadline:
+            if panel and MARK not in (panel[0].get("marks") or []):
+                wm(f'[con_id={panel[0]["id"]}] mark --add {MARK}')
+            return (*panel, nodes) if panel else (None, None, nodes)
+        time.sleep(0.05)
+
+
+def pick_output(outputs, current):
+    """Neighbouring monitor: middle -> right, right -> middle, left -> middle.
+    -> (output, single) where single=True means there is only one monitor."""
+    outs = sorted((o for o in outputs if o.get("active")), key=lambda o: (o["rect"]["x"], o["rect"]["y"]))
+    if not outs:
+        return None, True
+    if len(outs) == 1:
+        return outs[0], True
+    names = [o["name"] for o in outs]
+    i = names.index(current) if current in names else 0
+    return outs[i - 1 if i == len(outs) - 1 else i + 1], False
+
+
+def geometry(rect, single):
+    pw, ph = (float(v) for v in os.environ.get("REF_PANEL_SIZE", "38,60" if single else "45,85").split(","))
+    w, h = int(rect["width"] * pw / 100), int(rect["height"] * ph / 100)
+    x = rect["x"] + (rect["width"] - w - 24 if single else (rect["width"] - w) // 2)
+    return w, h, x, rect["y"] + (rect["height"] - h) // 2
+
+
+def hide(node):
+    wm(f'[con_id={node["id"]}] sticky disable, move scratchpad')  # sticky blocks the scratchpad
+
+
+def place(force, found=None, wait=4.0):
+    """Show (if hidden) and position the panel next to the monitor you're reading on, in ONE
+    command so sway draws it only at its final position; keep focus where it was.
+    force=False: leave a visible panel alone unless it's covering what you're reading."""
+    node, panel_output, nodes = found if found and found[0] is not None else find_panel(wait)
+    outputs = wm_json("get_outputs")
+    if node is None or not outputs:
+        log(f"place: panel window not found (pids={sorted(panel_pids())})")
+        return
+    foc = next(((n, o) for n, o in nodes if n.get("focused")), (None, None))
+    focused = foc[0]["id"] if foc[0] and foc[0]["id"] != node["id"] and \
+        foc[0].get("type") in ("con", "floating_con") else None
+    current = foc[1] if foc[1] and foc[1] != SCRATCH and foc[0] is not node else \
+        next((o["name"] for o in outputs if o.get("focused")), None)
+    target, single = pick_output(outputs, current)
+    hidden = panel_output == SCRATCH
+    if target is None or not (force or hidden or (panel_output == current and not single)):
+        return
+    w, h, x, y = geometry(target["rect"], single)
+    cmd = (f'[con_id={node["id"]}] ' + ("scratchpad show, " if hidden else "") +
+           f'floating enable, move to output "{target["name"]}", resize set {w} px {h} px, '
+           f'move absolute position {x} px {y} px, sticky enable')
+    if focused:
+        cmd += f"; [con_id={focused}] focus"
+    wm(cmd)
+
+
+def toggle():
+    """Hidden -> show it; visible -> hide it in the scratchpad."""
+    node, output, nodes = find_panel()
+    if node is None:
+        log(f"toggle: panel window not found (pids={sorted(panel_pids())})")
+    elif output == SCRATCH:
+        place(force=True, found=(node, output, nodes))
+    else:
+        hide(node)
+
+
+def spawn():
+    custom = os.environ.get("REF_PANEL_TERM")
+    if custom:
+        cmd = custom.split()
+    else:
+        names = [Path(os.environ.get("TERMINAL", "")).name] + list(TERMINALS)
+        cmd = next((TERMINALS[n] for n in names if n in TERMINALS and shutil.which(n)), None)
+        if cmd is None:
+            status("no terminal found; set REF_PANEL_TERM")
+            return False
+    install_rules()
+    proc = subprocess.Popen(cmd + [sys.executable, os.path.abspath(__file__), "--serve"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+    RUN.mkdir(parents=True, exist_ok=True)
+    (RUN / "termpid").write_text(str(proc.pid))
+    return True
+
+
+# ---------------------------------------------------------------- entry points
+
+def read_selection():
+    """Zathura's selection: PRIMARY, falling back to CLIPBOARD."""
+    import pyperclip as pc
+    for primary in (True, False):
+        try:
+            text = pc.paste(primary=True) if primary else pc.paste()
+        except TypeError:  # backend without PRIMARY support
+            continue
+        if text and text.strip():
+            return text
+    return ""
+
+
+def lookup(pdf):
+    """C-r. Same selection as the panel shows -> toggle instantly; otherwise run zathura-cite
+    and show the result."""
+    t0 = time.perf_counter()
+    pdf = Path(pdf).expanduser().resolve()
+    sel = re.sub(r"\s+", " ", read_selection()).strip()
+    if not sel:
+        status("nothing selected")
+        return
+    s, pid = load_state(), panel_pid()
+    cite = Path(__file__).resolve().with_name("zathura-cite")
+    version = cite.stat().st_mtime_ns if cite.exists() else 0
+    if pid and s and s.get("selection") == sel and s.get("file") == str(pdf) and s.get("version") == version:
+        toggle()
+        log(f"lookup: toggle in {1000 * (time.perf_counter() - t0):.0f} ms")
+        return
+    r = subprocess.run([str(cite) if cite.exists() else "zathura-cite", str(pdf), sel],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        status((r.stderr.strip().splitlines() or ["lookup failed"])[-1])
+        return
+    data = json.loads(r.stdout)
+    data.update(cur=0, mark=-1, version=version)  # re-run instead of toggling after an update
+    log(f"lookup: {data['refs'][0]['id']} style={data.get('style')} zathura={data.get('zathura')} "
+        f"locations={ {k: len(v) for k, v in (data.get('cited_at_by_ref') or {}).items()} }")
+    save_state(data)
+    if pid:
+        os.kill(pid, signal.SIGUSR1)  # repaint
+        place(force=False)            # unhides it if it was in the scratchpad
+    elif spawn():
+        place(force=True)
+    log(f"lookup: {data['refs'][0]['id']} in {1000 * (time.perf_counter() - t0):.0f} ms")
+
+
+def serve():
+    import termios
+    import tty
+
+    RUN.mkdir(parents=True, exist_ok=True)
+    PIDFILE.write_text(str(os.getpid()))
+    os.environ["REF_PANEL_SERVING"] = "1"
+    dirty = [True]
+
+    def repaint(*_):
+        dirty[0] = True
+
+    signal.signal(signal.SIGUSR1, repaint)
+    signal.signal(signal.SIGWINCH, repaint)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    tty.setcbreak(fd)
+    out = sys.stdout
+    out.write("\033[?1049h\033[?25l")
+    scroll, shown = 0, None
+    try:
+        while True:
+            if dirty[0]:
+                dirty[0] = False
+                s = load_state() or {}
+                ref = current(s)
+                if ref and (ref["id"], s.get("selection")) != shown:
+                    scroll, shown = 0, (ref["id"], s.get("selection"))
+                cols, rows = shutil.get_terminal_size()
+                lines = render(s, cols)
+                body = rows - 1
+                scroll = max(0, min(scroll, len(lines) - body))
+                view = lines[scroll:scroll + body]
+                more = f" {C['dim']}[{scroll + 1}-{scroll + len(view)}/{len(lines)}]{C['end']}" \
+                    if len(lines) > body else ""
+                foot = f"{C['warn']}{STATUS['msg']}{C['end']}" if time.time() < STATUS["until"] \
+                    else f"{C['dim']}{FOOTER}{C['end']}{more}"
+                out.write("\033[H\033[2J" + "\n".join(view) + f"\033[{rows};1H{foot}")
+                out.flush()
+            if not select.select([fd], [], [], 0.25)[0]:
+                if STATUS["msg"] and time.time() >= STATUS["until"]:
+                    STATUS["msg"] = ""
+                    dirty[0] = True  # bring the key hints back
+                continue
+            k = os.read(fd, 16).decode(errors="ignore")
+            rows = shutil.get_terminal_size().lines
+            if k == "Q":
+                break
+            elif k in ("q", "\x1b"):
+                node = find_panel()[0]
+                if node is not None:
+                    hide(node)
+            elif k in ("j", "\x1b[B"):
+                scroll += 1
+            elif k in ("k", "\x1b[A"):
+                scroll -= 1
+            elif k in (" ", "\x1b[6~", "\x06"):
+                scroll += rows - 3
+            elif k in ("\x1b[5~", "\x02"):
+                scroll -= rows - 3
+            elif k == "g":
+                scroll = 0
+            elif k in KEYS and (s := load_state()):
+                act(s, KEYS[k])
+            dirty[0] = True
+    finally:
+        out.write("\033[?25h\033[?1049l")
+        out.flush()
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        PIDFILE.unlink(missing_ok=True)
+
+
+def card(a):
+    """fzf preview: render one reference straight from your cache files."""
+    entries = json.loads(Path(a.meta).expanduser().read_text())
+    e = next((x for x in entries if x.get("id") == a.id), None)
+    if e is None:
+        print(f"{a.id}: not in {a.meta}")
+        return
+    locs, pos = [], []
+    if a.grobid_meta and Path(a.grobid_meta).expanduser().exists():
+        meta = json.loads(Path(a.grobid_meta).expanduser().read_text())
+        locs = [[m["p"], m["x"], m["y"], m["x"] + m["w"], m["y"] + m["h"]]
+                for m in meta.get("refMarkers", []) if m.get("id") == a.id]
+        pos = next((r.get("pos") or [] for r in meta.get("refBibs", []) if r.get("id") == a.id), [])
+    ref = {"id": a.id, "enriched": e, "page": pos[0]["p"] if pos else None}
+    mark = a.mark
+    if a.mark_file:  # read on every preview refresh, so the highlight follows C-A-n/p
+        try:
+            mark = int(json.loads(Path(a.mark_file).expanduser().read_text()).get("citation_index", -1))
+        except (OSError, ValueError, TypeError, AttributeError):
+            mark = -1
+    width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or shutil.get_terminal_size().columns)
+    print("\n".join(render_card(ref, width, locs, mark)))
+
+
+def main():
+    load_config()
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    g = ap.add_mutually_exclusive_group(required=True)
+    g.add_argument("--lookup", metavar="PDF")
+    g.add_argument("--do", choices=[*KEYS.values(), "toggle", "close"])
+    g.add_argument("--serve", action="store_true")
+    g.add_argument("--card", action="store_true", help="print one reference (fzf preview)")
+    ap.add_argument("--id", help="reference id, e.g. b3 (with --card)")
+    ap.add_argument("--meta", help="references_enriched.json (with --card)")
+    ap.add_argument("--grobid-meta", help="grobid_meta.json, for citation/bibliography pages (with --card)")
+    ap.add_argument("--mark", type=int, default=-1, help="citation index to highlight (with --card)")
+    ap.add_argument("--mark-file", help="JSON file whose citation_index to highlight, e.g. "
+                                        "/tmp/paper_reference_fzf_state.json (with --card)")
+    a = ap.parse_args()
+    if a.card:
+        if not (a.id and a.meta):
+            ap.error("--card needs --id and --meta")
+        card(a)
+    elif a.lookup:
+        lookup(a.lookup)
+    elif a.serve:
+        serve()
+    elif (pid := panel_pid()) is None:
+        return
+    elif a.do == "close":
+        os.kill(pid, signal.SIGTERM)
+    elif a.do == "toggle":
+        toggle()
+    elif s := load_state():
+        act(s, a.do)
+        os.kill(pid, signal.SIGUSR1)
+
+
+if __name__ == "__main__":
+    main()
