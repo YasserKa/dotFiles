@@ -3219,25 +3219,31 @@ Note: this uses Org's internal variable `org-link--search-failed'."
   ;; }}}
 
   (defun my/org-collapse-clocks ()
-    "Replace all CLOCK lines in the current entry with a single one
-that has the same total duration."
+    "Replace all CLOCK lines before today in the current entry with a
+single one that has the same total duration.  Today's clocks are kept."
     (interactive)
     (save-excursion
       (org-back-to-heading t)
       (let ((end (copy-marker (save-excursion (outline-next-heading) (point))))
+            (today (format-time-string "%Y-%m-%d"))
             (total 0)
             (start-str nil)
             (ins nil))
         (while (re-search-forward
                 "^[ \t]*CLOCK: \\[\\([^]]+\\)\\]--\\[[^]]+\\] +=> +\\([0-9]+\\):\\([0-9]+\\)[ \t]*$"
                 end t)
-          (setq total (+ total (* 60 (string-to-number (match-string 2)))
-                         (string-to-number (match-string 3))))
-          (unless ins
-            (setq start-str (match-string 1)
-                  ins (copy-marker (line-beginning-position))))
-          (delete-region (line-beginning-position)
-                         (min (point-max) (1+ (line-end-position)))))
+          (let ((this-start (match-string 1)))
+            ;; Only touch clocks whose start date is before today
+            (when (string< (substring this-start 0 10) today)
+              (setq total (+ total (* 60 (string-to-number (match-string 2)))
+                             (string-to-number (match-string 3))))
+              ;; Keep the earliest start time
+              (when (or (null start-str) (string< this-start start-str))
+                (setq start-str this-start))
+              (unless ins
+                (setq ins (copy-marker (line-beginning-position))))
+              (delete-region (line-beginning-position)
+                             (min (point-max) (1+ (line-end-position)))))))
         (when ins
           (goto-char ins)
           (let* ((system-time-locale "C")
