@@ -12,6 +12,7 @@ map ; focus_inputbar :
 
 # Yank the file as an org link
 unmap y
+map yy exec 'clipboard_copy "$FILE"'
 map yo exec '/home/yasser/.config/zathura/yank_zathura_link_handler "$FILE"'
 # Yank document with page to that's understood by link_handler protocol
 # This kind of quoting is necessary to bypass word splitting
@@ -19,6 +20,9 @@ map yp exec '/home/yasser/.config/zathura/yank_zathura_link_handler "$FILE" "$PA
 map ys exec '/home/yasser/.config/zathura/handle_document yank_section "$FILE" "$PAGE"'
 # Yank link in the document to clipboard
 map yl feedkeys c
+
+# Drag & drop
+map <A-d> exec 'dragon-drop "$FILE"'
 
 # References
 map <C-r> exec '/home/yasser/.config/zathura/ref-panel --lookup "$FILE"'
