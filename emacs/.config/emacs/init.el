@@ -387,6 +387,18 @@ Called after C has been inserted, so `following-char' is the char after it."
   (setq ispell-program-name (executable-find "hunspell"))
   (setq ispell-personal-dictionary (getenv "DICPATH"))
   (setq ispell-alternate-dictionary ispell-personal-dictionary)
+  ;; Allow for correct spell checking for couldn in couldn't
+  (setq ispell-local-dictionary-alist
+        '(("en_US"
+           "[[:alpha:]]"      ; casechars
+           "[^[:alpha:]]"     ; not-casechars
+           "['’]"             ; otherchars: straight AND curly apostrophe
+           nil                ; many-otherchars-p
+           ("-d" "en_US")     ; args passed to hunspell
+           nil
+           utf-8)))
+
+  (setq ispell-dictionary "en_US")
   )
 
 (defun my/save-word-to-dictionary ()
@@ -1439,8 +1451,8 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
     (dolist (cmd '(my/org-backlinks my/org-forward-links))
       (add-to-list 'my/open-elsewhere-commands cmd))
     (my/open-elsewhere-global-mode 1)
-  (with-eval-after-load 'embark
-    (require 'my-open-elsewhere-embark))
+    (with-eval-after-load 'embark
+      (require 'my-open-elsewhere-embark))
     )
 
   (use-package org-forwardlinks
@@ -1675,26 +1687,26 @@ Skips predicate tokens like todo:..., negated !words, and 1-char tokens."
   (advice-add 'org-ql-completing-read :around #'my/org-ql-preview--around)
 
   (defun my/org-refile-read-target (&optional prompt)
-  "Read a refile target with consult preview.
+    "Read a refile target with consult preview.
 Return it as (NAME FILE REGEXP POS), like `org-refile-get-location'."
-  (let* ((targets (seq-filter #'cadr (org-refile-get-targets)))
-         (preview (consult--jump-preview))
-         (choice
-          (consult--read
-           (mapcar #'car targets)
-           :prompt (or prompt "Refile to: ")
-           :require-match t
-           :sort nil
-           :category 'org-heading
-           :history 'org-refile-history
-           :state (lambda (action cand)
-                    (funcall preview action
-                             (when-let* ((tgt (assoc cand targets))
-                                         (file (nth 1 tgt))
-                                         (buf (find-file-noselect file)))
-                               (with-current-buffer buf
-                                 (copy-marker (or (nth 3 tgt) (point-min))))))))))
-    (assoc choice targets)))
+    (let* ((targets (seq-filter #'cadr (org-refile-get-targets)))
+           (preview (consult--jump-preview))
+           (choice
+            (consult--read
+             (mapcar #'car targets)
+             :prompt (or prompt "Refile to: ")
+             :require-match t
+             :sort nil
+             :category 'org-heading
+             :history 'org-refile-history
+             :state (lambda (action cand)
+                      (funcall preview action
+                               (when-let* ((tgt (assoc cand targets))
+                                           (file (nth 1 tgt))
+                                           (buf (find-file-noselect file)))
+                                 (with-current-buffer buf
+                                   (copy-marker (or (nth 3 tgt) (point-min))))))))))
+      (assoc choice targets)))
 
   (defun my/org-refile-with-preview (&optional arg)
     "Like `org-refile', but preview targets while navigating."
@@ -3785,19 +3797,19 @@ with ::#custom-id they become [[#custom-id][Heading]]."
   :init
   (setf (alist-get 'file org-link-frame-setup) #'find-file) ;; Make <return> open in current window
   (defun my/org-shift-return ()
-  "Use embark-act for citar links, otherwise open the link in another window."
-  (interactive)
-  (let* ((ctx (org-element-context))
-         (type (org-element-type ctx)))
-    (if (memq type '(citation citation-reference))
-        (embark-act)
-      (let ((inhibit-message t)
-            (org-link-frame-setup
-             (cons '(file . find-file-other-window)
-                   (assq-delete-all 'file (copy-alist org-link-frame-setup)))))
-        ;; Open link without losing focus of window
-        (update_i3_focus_window_config)
-        (org-open-at-point-global)))))
+    "Use embark-act for citar links, otherwise open the link in another window."
+    (interactive)
+    (let* ((ctx (org-element-context))
+           (type (org-element-type ctx)))
+      (if (memq type '(citation citation-reference))
+          (embark-act)
+        (let ((inhibit-message t)
+              (org-link-frame-setup
+               (cons '(file . find-file-other-window)
+                     (assq-delete-all 'file (copy-alist org-link-frame-setup)))))
+          ;; Open link without losing focus of window
+          (update_i3_focus_window_config)
+          (org-open-at-point-global)))))
 
   (defun my/org-new-item-below (&optional checkbox)
     "Insert a new list item after the whole current item (and its children).
