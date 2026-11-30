@@ -2,7 +2,6 @@
 
 "$XDG_CONFIG_HOME/i3/set_i3_focus_on_window_activation_configuration" none 2
 
-TMP_FILE=$(mktemp)
 TEMPLATE="url"
 
 case "$1" in
@@ -27,101 +26,13 @@ encode_url() {
 	printf '\n'
 }
 
-define() {
-	word="$1"
-	local max_attempts=2
-	local delay=1
-	local attempt=1
-	local response
-
-	# NOTE: api.dictionaryapi.dev not working
-	curl -s "https://en.wiktionary.org/w/api.php?action=query&titles=$1&prop=extracts&explaintext=1&format=json&formatversion=2" |
-		jq -r '.query.pages[0].extract' |
-		awk '
-    /^== [A-Za-z ]+ ==$/ { eng = ($0 == "== English ==") }
-    eng && /^=+ (Noun|Verb|Adjective|Adverb|Pronoun|Preposition|Conjunction|Interjection|Determiner|Numeral) =+$/ { print; flag=1; next }
-    eng && /^=+[^=]/ { flag=0 }
-    flag
-  '
-	return 0
-
-	while ((attempt <= max_attempts)); do
-		# Needs IPv4 to work
-		response=$(curl -fsSL --ipv4 --connect-timeout 5 -w '\n%{http_code}' "https://api.dictionaryapi.dev/api/v2/entries/en/$word")
-		status=$?
-		http_code=$(tail -n1 <<<"$response")
-		body=$(sed '$d' <<<"$response")
-
-		if [[ $status -eq 0 ]]; then
-			break
-		fi
-
-		# Error code 404: the word isn't found
-		if [[ "$http_code" == "502" ]]; then
-			echo "Got 502, retrying ($attempt/$max_attempts)..." >&2
-			sleep "$delay"
-			((attempt++))
-		else
-			# Only provide needed sections
-			curl -s "https://en.wiktionary.org/w/api.php?action=query&titles=$1&prop=extracts&explaintext=1&format=json&formatversion=2" |
-				jq -r '.query.pages[0].extract' |
-				awk '
-    		/^== [A-Za-z ]+ ==$/ { eng = ($0 == "== English ==") }
-    		eng && /^=+ (Noun|Verb|Adjective|Adverb|Pronoun|Preposition|Conjunction|Interjection|Determiner|Numeral) =+$/ { print; flag=1; next }
-    		eng && /^=+[^=]/ { flag=0 }
-    		flag
-  		'
-			echo "curl failed with exit code $status (http $http_code)" >&2
-			return 0
-		fi
-	done
-
-	if [[ $attempt -gt $max_attempts ]]; then
-		echo "Failed after $max_attempts attempts" >&2
-		return 1
-	fi
-
-	echo "$body" | jq -r '
-  def clean: gsub("\\s+";" ") | gsub("^ +| +$";"");
-  .[0] as $e
-  | "Word: \($e.word)\n"
-  + (
-      $e.meanings
-      | map(
-          "Part of speech: \(.partOfSpeech)\n"
-          + (
-              .definitions
-              | map(
-                  "- Definition: \(.definition | clean)\n"
-                  + (if (.example? and .example != null and .example != "") then
-                       "  Example: \(.example | clean)\n"
-                     else
-                       ""
-                     end)
-                )
-              | join("\n")
-            )
-        )
-      | join("\n\n")
-    )
-' | sed --expression 1d
-}
-
 URL_HOST="$(echo "$QUTE_URL" | awk -F '/' '{print $3}')"
 
 # Store word definition in different way
 if [[ "$URL_HOST" == "www.merriam-webster.com" || "$URL_HOST" == "www.wordreference.com" ]]; then
 	WORD="$(echo "$QUTE_URL" | awk -F '/' '{print $NF}')"
 
-	DEFINITION="$(define "$WORD")"
-	echo "$DEFINITION" >|"$TMP_FILE"
-	# <Bar> = escaped "|" so vim doesn't treat it as a top-level command separator
-	# (needed because %d|wq itself contains a "|" inside the mapping string)
-	"$TERMINAL" --title "fullscreen" -e "$EDITOR" "$TMP_FILE" +"nnoremap <C-c><C-c> <esc>:q<cr> | inoremap <C-c><C-c> <esc>:q<cr> | nnoremap <C-c><C-k> <esc>:%d<Bar>wq<cr> | inoremap <C-c><C-k> <esc>:%d<Bar>wq<cr>"
-	DEFINITION="$(cat "$TMP_FILE")"
-	[[ -z "$DEFINITION" ]] && exit 0
-	# Remove "Word: <word>" line
-	emacsclient --socket-name="$EMACS_ORG_SOCKET" --no-wait "org-protocol://capture?template=word&url=$WORD&title=$(encode_url "$DEFINITION")"
+	capture_word_dictionary "$WORD"
 	echo ":message-info 'Word captured'" >>"$QUTE_FIFO"
 	exit 0
 fi

@@ -1,0 +1,14 @@
+[Unit]
+Description=Moon+ Reader → PC bridge
+After=network-online.target
+
+[Service]
+ExecStart=%h/bin/helpers/reader_bridge
+WorkingDirectory=%h
+Restart=on-failure
+RestartSec=5
+# Python output goes straight to the journal instead of being buffered
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=default.target

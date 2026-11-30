@@ -5,12 +5,16 @@ selected in zathura. Keep it next to zathura-cite (it runs that for the lookup).
 
   ref-panel --lookup $FILE    C-r: look up the selection and show it; the same selection
                               again hides / shows the panel (instant, no lookup)
+  ref-panel --lookup PDF|KEY --text "Kristiansen (2010)"
+                              the same from a terminal; PDF can be a Zotero item key
   ref-panel --do ACTION       act from zathura without focusing the panel:
                               next prev bib ref url libkey viewer toggle close
   ref-panel --serve           the panel itself (spawned automatically)
   ref-panel --card --id b3 --meta references_enriched.json [--grobid-meta grobid_meta.json]
             [--mark-file /tmp/paper_reference_fzf_state.json]
                               print one reference card, for your fzf --preview
+
+If the paper isn't open in zathura, n/p/b open and focus it (on the monitor you were reading on).
 
 Panel keys: n/p next/previous citation in the text, b bibliography entry, Tab next reference
 (for [3-5]), o url, Alt-o LibKey, v your fzf viewer, j/k/Space/PgUp/PgDn scroll, q hide, Q quit.
@@ -99,6 +103,8 @@ def status(msg, secs=4.0):
     when not running inside the panel (C-r, --do)."""
     STATUS.update(msg=msg, until=time.time() + secs)
     log(f"status: {msg}")
+    if not os.environ.get("REF_PANEL_SERVING") and sys.stderr.isatty():
+        print(f"ref-panel: {msg}", file=sys.stderr)
     if not os.environ.get("REF_PANEL_SERVING") and shutil.which("notify-send"):
         subprocess.run(["notify-send", "-a", "ref-panel", "ref-panel", msg])
 
@@ -153,6 +159,79 @@ def gdbus(bus, method, *args):
     return None
 
 
+def zathura_names():
+    out = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+                          "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames"],
+                         capture_output=True, text=True).stdout
+    return re.findall(r"org\.pwmt\.zathura\.PID-\d+", out)
+
+
+def zathura_file(bus):
+    """The document a zathura instance shows, or None (gone / nothing loaded yet)."""
+    r = subprocess.run(["gdbus", "call", "--session", "--dest", bus, "--object-path", "/org/pwmt/zathura",
+                        "--method", "org.freedesktop.DBus.Properties.Get", "org.pwmt.zathura", "filename"],
+                       capture_output=True, text=True)
+    m = re.search(r"'(.+)'", r.stdout) if r.returncode == 0 else None
+    return str(Path(m.group(1)).resolve()) if m else None
+
+
+def reading_output(outputs):
+    """Where to open zathura: the monitor you were last reading on, else the panel's neighbour."""
+    try:
+        name = (RUN / "reading_output").read_text().strip()
+        if any(o["name"] == name and o.get("active") for o in outputs):
+            return name
+    except OSError:
+        pass
+    node, panel_out, _ = find_panel()
+    outs = [o["name"] for o in sorted((o for o in outputs if o.get("active")), key=lambda o: o["rect"]["x"])]
+    if panel_out in outs and len(outs) > 1:
+        i = outs.index(panel_out)
+        return outs[i - 1] if i > 0 else outs[i + 1]
+    return outs[0] if outs else None
+
+
+def zathura_for(s):
+    """A zathura showing s["file"]: the one from the lookup, any other that has it open,
+    or a new one opened (and focused) on the monitor you were reading on. Updates s["zathura"]."""
+    if not shutil.which("gdbus"):
+        status("gdbus not installed")
+        return None
+    pdf = s.get("file")
+    bus = s.get("zathura")
+    if bus and zathura_file(bus) == pdf:
+        return bus
+    for name in zathura_names():
+        if zathura_file(name) == pdf:
+            s["zathura"] = name
+            return name
+    if not pdf or not Path(pdf).exists():
+        status(f"document not found: {pdf}")
+        return None
+    status(f"opening {Path(pdf).name} in zathura…", 3)
+    out = reading_output(wm_json("get_outputs") or [])
+    if out:
+        wm(f'focus output "{out}"')  # so the new window maps there, not behind the panel
+    proc = subprocess.Popen(["zathura", pdf], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    want, deadline = f"org.pwmt.zathura.PID-{proc.pid}", time.time() + 15
+    bus = None
+    while time.time() < deadline and proc.poll() is None:
+        names = zathura_names()
+        cands = [want] if want in names else names
+        bus = next((n for n in cands if zathura_file(n) == pdf), None)
+        if bus:
+            break
+        time.sleep(0.15)
+    if not bus:
+        status(f"zathura didn't open {Path(pdf).name}")
+        return None
+    s["zathura"] = bus
+    s["_opened_pid"] = proc.pid  # highlight() focuses it instead of keeping the panel focused
+    log(f"opened {pdf} in {bus} on {out}")
+    return bus
+
+
 NOFOCUS_WARNED = [False]
 
 
@@ -193,7 +272,11 @@ def highlight(s, locs):
     fmt = lambda l: f"{l[1]:.2f}, {l[3]:.2f}, {l[2]:.2f}, {l[4]:.2f}"  # zathura wants (x1, x2, y1, y2)
     prim = ", ".join(f"({fmt(l)})" for l in locs if l[0] == first)
     sec = ", ".join(f"(uint32 {int(l[0]) - 1}, {fmt(l)})" for l in locs if l[0] != first)
-    serving = bool(os.environ.get("REF_PANEL_SERVING"))
+    bus = zathura_for(s)
+    if bus is None:
+        return False
+    opened = s.pop("_opened_pid", None)
+    serving = bool(os.environ.get("REF_PANEL_SERVING")) and not opened  # keep the panel focused?
     cmd = no_focus_cmd() if serving else []
     if cmd:
         # No pipes: your script leaves a background job (the 1 s revert) holding any inherited
@@ -201,14 +284,16 @@ def highlight(s, locs):
         rc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
         if rc:
             log(f"focus script {cmd[0]} exited {rc}")
-    err = gdbus(s.get("zathura"), "HighlightRects", int(first) - 1, f"[{prim}]", f"[{sec}]" if sec else "@a(udddd) []")
+    err = gdbus(bus, "HighlightRects", int(first) - 1, f"[{prim}]", f"[{sec}]" if sec else "@a(udddd) []")
     ref = current(s) or {}
-    log(f"highlight {ref.get('id')} style={s.get('style')} p.{first} {locs[0][1:]} bus={s.get('zathura')} "
+    log(f"highlight {ref.get('id')} style={s.get('style')} p.{first} {locs[0][1:]} bus={bus} "
         f"-> {err or 'ok'}")
     if err:
         status(f"zathura: {err}", 8)
     if serving and not cmd:
         keep_panel_focus()  # only without your script: take focus back from zathura
+    if opened:
+        wm(f"[pid={opened}] focus")  # just opened it: focus it
     return err is None
 
 
@@ -448,6 +533,8 @@ def place(force, found=None, wait=4.0):
         foc[0].get("type") in ("con", "floating_con") else None
     current = foc[1] if foc[1] and foc[1] != SCRATCH and foc[0] is not node else \
         next((o["name"] for o in outputs if o.get("focused")), None)
+    if current:
+        (RUN / "reading_output").write_text(current)
     target, single = pick_output(outputs, current)
     hidden = panel_output == SCRATCH
     if target is None or not (force or hidden or (panel_output == current and not single)):
@@ -506,12 +593,24 @@ def read_selection():
     return ""
 
 
-def lookup(pdf):
-    """C-r. Same selection as the panel shows -> toggle instantly; otherwise run zathura-cite
-    and show the result."""
+def resolve_pdf(arg):
+    """A path, or a Zotero item key (the folder name under ~/.config/Zotero/storage)."""
+    p = Path(arg).expanduser()
+    if p.exists():
+        return p.resolve()
+    pdfs = sorted((Path.home() / ".config" / "Zotero" / "storage" / arg).glob("*.pdf"))
+    return pdfs[0].resolve() if pdfs else None
+
+
+def lookup(pdf_arg, text=None):
+    """C-r, or a terminal with --text. Same text as the panel shows -> toggle instantly;
+    otherwise run zathura-cite and show the result."""
     t0 = time.perf_counter()
-    pdf = Path(pdf).expanduser().resolve()
-    sel = re.sub(r"\s+", " ", read_selection()).strip()
+    pdf = resolve_pdf(pdf_arg)
+    if pdf is None:
+        status(f"no such file or Zotero key: {pdf_arg}")
+        return
+    sel = re.sub(r"\s+", " ", text if text is not None else read_selection()).strip()
     if not sel:
         status("nothing selected")
         return
@@ -641,7 +740,8 @@ def main():
     load_config()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     g = ap.add_mutually_exclusive_group(required=True)
-    g.add_argument("--lookup", metavar="PDF")
+    g.add_argument("--lookup", metavar="PDF", help="a path or a Zotero item key")
+    ap.add_argument("--text", help="look up this text instead of the selection (with --lookup)")
     g.add_argument("--do", choices=[*KEYS.values(), "toggle", "close"])
     g.add_argument("--serve", action="store_true")
     g.add_argument("--card", action="store_true", help="print one reference (fzf preview)")
@@ -657,7 +757,7 @@ def main():
             ap.error("--card needs --id and --meta")
         card(a)
     elif a.lookup:
-        lookup(a.lookup)
+        lookup(a.lookup, a.text)
     elif a.serve:
         serve()
     elif (pid := panel_pid()) is None:

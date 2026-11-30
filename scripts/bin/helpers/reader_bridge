@@ -1,0 +1,142 @@
+#!/usr/bin/env python
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from datetime import datetime
+from pathlib import Path
+import json, os, socket, subprocess, unicodedata
+
+HOME = Path.home()
+MANIFEST = HOME / "Documents/zotero_papers_mirror/.zotero-mirror-manifest.json"
+REF_PANEL = str(HOME / ".config/zathura/ref-panel")
+LOG = HOME / "reader-bridge.log"
+TABLET_ROOTS = [
+    "/sdcard/syncthing/papers_structured",
+    "/storage/emulated/0/syncthing/papers_structured",  # same folder, other spelling
+]
+
+
+def norm(s):
+    return unicodedata.normalize("NFC", s)
+
+
+def log(msg):
+    with open(LOG, "a", encoding="utf-8") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M:%S}  {msg}\n")
+
+
+# ---------- manifest (reloaded only when the file changes) ----------
+_cache = {"mtime": None}
+
+
+def load_manifest():
+    mtime = MANIFEST.stat().st_mtime
+    if _cache["mtime"] != mtime:
+        data = json.loads(MANIFEST.read_text(encoding="utf-8"))
+        _cache["root"] = norm(data["mirrorRoot"].rstrip("/"))
+        _cache["entries"] = {norm(k): v for k, v in data["entries"].items()}
+        _cache["mtime"] = mtime
+    return _cache["root"], _cache["entries"]
+
+
+def resolve_source(tablet_path):
+    root, entries = load_manifest()
+    p = norm(tablet_path.strip())
+
+    # 1) Exact: tablet path -> destPath -> sourcePath
+    for tr in TABLET_ROOTS:
+        if p.startswith(tr + "/"):
+            entry = entries.get(root + p[len(tr) :])
+            if entry:
+                return entry["sourcePath"]
+            break
+
+    # 2) Fallback: match by file name (e.g. ".../Cache/Some paper.pdf.po")
+    name = os.path.basename(p)
+    if name.casefold().endswith(".po"):
+        name = name[:-3]
+    name = name.casefold()
+    stem = os.path.splitext(name)[0]
+    matches = {
+        e["sourcePath"]
+        for e in entries.values()
+        if os.path.basename(e["destPath"]).casefold() == name
+        or os.path.splitext(e["displayName"])[0].casefold() == stem
+    }
+    if len(matches) == 1:
+        return matches.pop()
+    log(f"{len(matches)} matches for {name!r}")
+    return None
+
+
+# ---------- handlers: each returns (status code, message) ----------
+def append(filename, text):
+    with open(HOME / filename, "a", encoding="utf-8") as f:
+        f.write(f"{datetime.now():%Y-%m-%d %H:%M}\t{text}\n")
+
+
+def store_word(text):
+    if not text:
+        return 400, "empty"
+    subprocess.Popen(
+        (f'capture_word_dictionary "{text}"'),
+        shell=True,
+        text=True,
+    )
+    return 200, "ok"
+
+
+def open_reference(body):
+    path, _, text = body.strip().partition("\n")
+    text = text.strip()
+    if not path or not text:
+        return 400, "expected: <path>\\n<text>"
+    src = resolve_source(path)
+    if not src:
+        log(f"NOT FOUND: {path!r}")
+        return 404, "paper not found in manifest"
+    log(f"lookup {src!r} text {text!r}")
+    r = subprocess.run(
+        [REF_PANEL, "--lookup", src, "--text", text],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    if r.returncode != 0:
+        log(f"ref-panel failed: {r.stderr.strip()}")
+        return 500, r.stderr.strip() or "ref-panel failed"
+    return 200, r.stdout.strip() or "ok"
+
+
+ROUTES = {
+    "/store_word": store_word,
+    "/open_reference": open_reference,
+}
+
+
+# ---------- server ----------
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path == "/ping":
+            self._reply(200, socket.gethostname())
+        else:
+            self._reply(404, "not found")
+
+    def do_POST(self):
+        handler = ROUTES.get(self.path)
+        if not handler:
+            return self._reply(404, "unknown endpoint")
+        length = int(self.headers.get("Content-Length", 0))
+        body = self.rfile.read(length).decode("utf-8")
+        try:
+            self._reply(*handler(body))
+        except Exception as e:
+            log(f"ERROR {self.path}: {e!r}")
+            self._reply(500, str(e))
+
+    def _reply(self, code, msg):
+        self.send_response(code)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.end_headers()
+        self.wfile.write(msg.encode("utf-8"))
+
+
+ThreadingHTTPServer(("0.0.0.0", 8765), H).serve_forever()
