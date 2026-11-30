@@ -1,0 +1,298 @@
+#!/usr/bin/env python3
+"""
+zotero-paper: find a paper in your Zotero library and print or open its PDF.
+
+  zotero-paper find|open --doi 10.1145/2939672.2939778
+  zotero-paper find|open --arxiv 1703.04730
+  zotero-paper find|open --title "Why should I trust you?" [--year 2016]
+  zotero-paper find|open --ref KEY b18     a reference from your GROBID cache
+                                           (~/.cache/papers_references/KEY), e.g. from the fzf viewer:
+                                           zotero-paper open --ref "$ZOTERO_CODE" {1}
+
+The options combine; matching tries DOI, then arXiv ID, then title (+ year within ±1).
+  find   prints the PDF path (--json: the whole match)
+  open   focuses a zathura already showing the PDF, else opens it in zathura and focuses it
+
+Exit status: 0 found with a PDF, 1 not in your library, 2 in your library but no PDF attached.
+When not run from a terminal (e.g. fzf execute-silent), problems are shown as notifications.
+
+Reads zotero.sqlite directly: read-only and lock-free, so Zotero needn't be running.
+ZOTERO_DIR: your Zotero data directory, with zotero.sqlite and storage/ (default ~/.config/Zotero).
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import unicodedata
+import xml.etree.ElementTree as ET
+from difflib import SequenceMatcher
+from pathlib import Path
+
+ARXIV_RE = re.compile(r"arxiv(?:\.org/(?:abs|pdf)/|[:.\s]\s*)(?:arxiv:)?(\d{4}\.\d{4,5}|[a-z\-]+(?:\.[a-z]{2})?/\d{7})",
+                      re.I)
+REFS_DIR = Path.home() / ".cache" / "papers_references"
+_LIB = []
+
+
+def zotero_dir():
+    return Path(os.path.expanduser(os.environ.get("ZOTERO_DIR", "~/.config/Zotero")))
+
+
+def fold(t):
+    t = unicodedata.normalize("NFKD", t or "")
+    return "".join(c for c in t if not unicodedata.combining(c)).lower()
+
+
+def norm_doi(d):
+    d = re.sub(r"^\s*(https?://(dx\.)?doi\.org/|doi:\s*)", "", (d or "").strip(), flags=re.I)
+    return d.lower().rstrip(".") or None
+
+
+def norm_title(t):
+    return re.sub(r"[^a-z0-9]+", " ", fold(t)).strip()
+
+
+def arxiv_ids(*texts):
+    return {m.group(1).lower() for t in texts if t for m in ARXIV_RE.finditer(t)}
+
+
+# ---------------------------------------------------------------- the library
+
+def library():
+    """DOIs / arXiv IDs / titles / years and PDF paths of your library, from zotero.sqlite.
+    Opened with immutable=1: read-only and ignores Zotero's lock, so it can't disturb Zotero."""
+    if _LIB:
+        return _LIB[0]
+    import sqlite3
+    db = zotero_dir() / "zotero.sqlite"
+    if not db.exists():
+        raise FileNotFoundError(f"{db} not found; set ZOTERO_DIR to your Zotero data directory")
+    con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+    items = {}
+    for iid, key, field, value in con.execute("""
+            SELECT i.itemID, i.key, f.fieldName, v.value
+            FROM items i
+            JOIN itemTypes t ON t.itemTypeID = i.itemTypeID
+            JOIN itemData d ON d.itemID = i.itemID
+            JOIN fields f ON f.fieldID = d.fieldID
+            JOIN itemDataValues v ON v.valueID = d.valueID
+            WHERE t.typeName NOT IN ('attachment', 'note', 'annotation')
+              AND i.itemID NOT IN (SELECT itemID FROM deletedItems)
+              AND f.fieldName IN ('DOI', 'title', 'date', 'extra', 'url', 'archiveID')"""):
+        items.setdefault(iid, {"key": key})[field] = str(value)
+    pdfs = {}
+    for parent, akey, path, ctype in con.execute("""
+            SELECT a.parentItemID, i.key, a.path, a.contentType
+            FROM itemAttachments a JOIN items i ON i.itemID = a.itemID
+            WHERE a.parentItemID IS NOT NULL AND a.path IS NOT NULL
+              AND a.itemID NOT IN (SELECT itemID FROM deletedItems)"""):
+        if ctype == "application/pdf" or path.lower().endswith(".pdf"):
+            if path.startswith("storage:"):
+                full = zotero_dir() / "storage" / akey / path[len("storage:"):]
+            elif os.path.isabs(path):
+                full = Path(path)
+            else:
+                continue  # "attachments:" paths depend on Zotero's base-directory pref
+            pdfs.setdefault(parent, []).append(str(full))
+    con.close()
+    by_doi, by_arxiv, by_title = {}, {}, {}
+    for iid, it in items.items():
+        extra = it.get("extra", "")
+        for d in [it.get("DOI")] + re.findall(r"^DOI:\s*(\S+)", extra, re.M | re.I):
+            if norm_doi(d):
+                by_doi.setdefault(norm_doi(d), iid)
+        for a in arxiv_ids(it.get("archiveID"), it.get("url"), extra, it.get("DOI")):
+            by_arxiv.setdefault(a, iid)
+        if it.get("title"):
+            by_title.setdefault(norm_title(it["title"]), []).append(iid)
+        m = re.search(r"\d{4}", it.get("date", ""))
+        it["year"] = int(m.group()) if m else None
+    _LIB.append({"items": items, "pdfs": pdfs, "doi": by_doi, "arxiv": by_arxiv, "title": by_title})
+    return _LIB[0]
+
+
+def match(dois=(), arxivs=(), titles=(), years=(), texts=()):
+    """DOI, then arXiv ID (given, or found in `texts`: raw reference, URLs, DOIs), then title
+    with the year within ±1. -> {"key", "how", "title", "pdf"} or None."""
+    lib = library()
+    hit, how = None, None
+    for d in dois:
+        if norm_doi(d) in lib["doi"]:
+            hit, how = lib["doi"][norm_doi(d)], "DOI"
+            break
+    if hit is None:
+        for a in [a.lower() for a in arxivs if a] + sorted(arxiv_ids(*texts, *dois)):
+            a = re.sub(r"^arxiv:|v\d+$", "", a)
+            if a in lib["arxiv"]:
+                hit, how = lib["arxiv"][a], "arXiv ID"
+                break
+    if hit is None:
+        ys = {int(str(y)[:4]) for y in years if y and str(y)[:4].isdigit()}
+        year_ok = lambda iid: not ys or lib["items"][iid]["year"] is None or \
+            min(abs(lib["items"][iid]["year"] - y) for y in ys) <= 1
+        ts = list(dict.fromkeys(norm_title(t) for t in titles if t and len(norm_title(t)) > 15))
+        for t in ts:
+            cands = [i for i in lib["title"].get(t, []) if year_ok(i)]
+            if cands:
+                hit, how = cands[0], "title"
+                break
+        if hit is None:  # near-identical long titles (punctuation, a typo, "&" vs "and")
+            for t in (t for t in ts if len(t) > 30):
+                for zt, iids in lib["title"].items():
+                    if abs(len(zt) - len(t)) < 8 and SequenceMatcher(None, t, zt).ratio() > 0.93:
+                        cands = [i for i in iids if year_ok(i)]
+                        if cands:
+                            hit, how = cands[0], "title"
+                            break
+                if hit is not None:
+                    break
+    if hit is None:
+        return None
+    it = lib["items"][hit]
+    pdfs = [p for p in lib["pdfs"].get(hit, []) if Path(p).exists()]
+    return {"key": it["key"], "how": how, "title": it.get("title"), "pdf": pdfs[0] if pdfs else None}
+
+
+def match_ref(ref):
+    """A reference as zathura-cite / ref-panel describe it (doi, url, raw, title, year, enriched)."""
+    e = ref.get("enriched") or {}
+    return match(dois=[d for d in (ref.get("doi"), e.get("doi")) if d],
+                 titles=[ref.get("title"), e.get("title")],
+                 years=[ref.get("year"), e.get("year"), (e.get("publication_date") or "")[:4]],
+                 texts=[ref.get("raw"), ref.get("url"), e.get("url")])
+
+
+def ref_from_cache(key, ref_id):
+    """Build that reference from ~/.cache/papers_references/KEY (TEI + enriched + grobid_meta)."""
+    d = REFS_DIR / key
+    ref, found = {"id": ref_id}, False
+    T = "{http://www.tei-c.org/ns/1.0}"
+    tei = d / "paper.tei.xml"
+    if tei.exists():
+        for b in ET.parse(tei).getroot().iter(f"{T}biblStruct"):
+            if b.get("{http://www.w3.org/XML/1998/namespace}id") != ref_id:
+                continue
+            text = lambda el: " ".join("".join(el.itertext()).split()) if el is not None else ""
+            ref["title"] = text(b.find(f"{T}analytic/{T}title")) or text(b.find(f"{T}monogr/{T}title"))
+            ref["doi"] = text(b.find(f".//{T}idno[@type='DOI']")) or None
+            ref["raw"] = " ".join([text(b.find(f"{T}note[@type='raw_reference']")),
+                                   text(b.find(f".//{T}idno[@type='arXiv']"))])
+            date = b.find(f".//{T}imprint/{T}date")
+            ref["year"] = (date.get("when") or "")[:4] if date is not None else None
+            found = True
+            break
+    for name in ("references_enriched.json", "references_enriches.json"):
+        if (d / name).exists():
+            ref["enriched"] = next((e for e in json.loads((d / name).read_text()) if e.get("id") == ref_id), {})
+            found |= bool(ref["enriched"])
+            break
+    if (d / "grobid_meta.json").exists():
+        meta = json.loads((d / "grobid_meta.json").read_text())
+        ref["url"] = next((r.get("url") for r in meta.get("refBibs", []) if r.get("id") == ref_id), None)
+    if not found:
+        raise FileNotFoundError(f"no reference {ref_id} in {d}")
+    return ref
+
+
+# ---------------------------------------------------------------- opening
+
+def zathura_names():
+    out = subprocess.run(["gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path",
+                          "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames"],
+                         capture_output=True, text=True).stdout
+    return re.findall(r"org\.pwmt\.zathura\.PID-\d+", out)
+
+
+def zathura_file(bus):
+    r = subprocess.run(["gdbus", "call", "--session", "--dest", bus, "--object-path", "/org/pwmt/zathura",
+                        "--method", "org.freedesktop.DBus.Properties.Get", "org.pwmt.zathura", "filename"],
+                       capture_output=True, text=True)
+    m = re.search(r"'(.+)'", r.stdout) if r.returncode == 0 else None
+    return str(Path(m.group(1)).resolve()) if m else None
+
+
+def focus_pid(pid):
+    for wm in ("swaymsg", "i3-msg"):
+        if shutil.which(wm):
+            subprocess.run([wm, f"[pid={pid}] focus"], capture_output=True)
+            return
+
+
+def open_pdf(pdf):
+    """Focus a zathura already showing pdf; else open it in zathura (on the focused monitor) and focus it."""
+    pdf = str(Path(pdf).resolve())
+    if shutil.which("gdbus"):
+        for name in zathura_names():
+            if zathura_file(name) == pdf:
+                focus_pid(name.rsplit("-", 1)[1])
+                return
+    proc = subprocess.Popen(["zathura", pdf], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    # wait until its window exists (zathura is on D-Bus once the PDF is loaded), then focus it
+    name, deadline = f"org.pwmt.zathura.PID-{proc.pid}", time.time() + 10
+    while shutil.which("gdbus") and time.time() < deadline and proc.poll() is None:
+        if name in zathura_names():
+            break
+        time.sleep(0.1)
+    focus_pid(proc.pid)
+
+
+# ---------------------------------------------------------------- CLI
+
+def say(msg):
+    print(f"zotero-paper: {msg}", file=sys.stderr)
+    if not sys.stderr.isatty() and shutil.which("notify-send"):
+        subprocess.run(["notify-send", "-a", "zotero-paper", "zotero-paper", msg])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("action", choices=["find", "open"])
+    ap.add_argument("--doi")
+    ap.add_argument("--arxiv")
+    ap.add_argument("--title")
+    ap.add_argument("--year")
+    ap.add_argument("--ref", nargs=2, metavar=("KEY", "ID"), help="Zotero key of the citing paper + reference id")
+    ap.add_argument("--json", action="store_true", help="find: print the whole match as JSON")
+    a = ap.parse_args()
+    if not (a.doi or a.arxiv or a.title or a.ref):
+        ap.error("give at least one of --doi, --arxiv, --title, --ref")
+    try:
+        if a.ref:
+            ref = ref_from_cache(*a.ref)
+            for k in ("doi", "title", "year"):
+                if getattr(a, k):
+                    ref[k] = getattr(a, k)
+            m = match_ref(ref)
+            if m is None and a.arxiv:
+                m = match(arxivs=[a.arxiv])
+        else:
+            m = match(dois=[a.doi] if a.doi else [], arxivs=[a.arxiv] if a.arxiv else [],
+                      titles=[a.title] if a.title else [], years=[a.year] if a.year else [])
+    except (OSError, ValueError, ET.ParseError) as e:
+        say(str(e))
+        return 1
+    if a.json:
+        print(json.dumps(m, ensure_ascii=False))
+    if m is None:
+        if not a.json:
+            say("not in your Zotero library")
+        return 1
+    if not m["pdf"]:
+        if not a.json:
+            say(f"in your Zotero library ({m['how']} match: {m['title']}), but no PDF attached")
+        return 2
+    if a.action == "open":
+        open_pdf(m["pdf"])
+    elif not a.json:
+        print(m["pdf"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

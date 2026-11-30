@@ -89,7 +89,7 @@ export ADAPTER=$(ls /sys/class/power_supply | grep -E '^ADP' | tail -n1 | cut -d
 # shellcheck disable=1091
 source "$XDG_CONFIG_HOME/fzf/config"
 
-PATH=$PATH:$HOME/bin:$HOME/.local/bin:$XDG_CONFIG_HOME/jupyter/bin:$XDG_CONFIG_HOME/neomutt/bin:$XDG_CONFIG_HOME/tmux/bin:$XDG_DATA_HOME/cargo/bin:$XDG_DATA_HOME/npm/bin
+PATH=$PATH:$HOME/bin:$HOME/.local/bin:$XDG_CONFIG_HOME/jupyter/bin:$XDG_CONFIG_HOME/neomutt/bin:$XDG_CONFIG_HOME/tmux/bin:$XDG_DATA_HOME/cargo/bin:$XDG_DATA_HOME/npm/bin:$XDG_CONFIG_HOME/Zotero/bin
 PATH=$PATH$(find "$HOME/bin/" -xtype d -printf ":%p")
 export PATH
 

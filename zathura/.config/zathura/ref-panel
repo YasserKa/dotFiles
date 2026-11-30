@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
 ref-panel: a sidecar terminal on sway showing the enriched info for the reference you
-selected in zathura. Keep it next to zathura-cite (it runs that for the lookup).
+selected in zathura. Uses zathura-cite and zotero-paper (next to it or on PATH).
 
   ref-panel --lookup $FILE    C-r: look up the selection and show it; the same selection
                               again hides / shows the panel (instant, no lookup)
   ref-panel --lookup PDF|KEY --text "Kristiansen (2010)"
                               the same from a terminal; PDF can be a Zotero item key
   ref-panel --do ACTION       act from zathura without focusing the panel:
-                              next prev bib ref url libkey viewer toggle close
+                              next prev bib ref open url libkey viewer toggle close
   ref-panel --serve           the panel itself (spawned automatically)
   ref-panel --card --id b3 --meta references_enriched.json [--grobid-meta grobid_meta.json]
             [--mark-file /tmp/paper_reference_fzf_state.json]
@@ -17,7 +17,10 @@ selected in zathura. Keep it next to zathura-cite (it runs that for the lookup).
 If the paper isn't open in zathura, n/p/b open and focus it (on the monitor you were reading on).
 
 Panel keys: n/p next/previous citation in the text, b bibliography entry, Tab next reference
-(for [3-5]), o url, Alt-o LibKey, v your fzf viewer, j/k/Space/PgUp/PgDn scroll, q hide, Q quit.
+(for [3-5]), Enter open the cited paper from your Zotero library, o url, Alt-o LibKey,
+v your fzf viewer, j/k/Space/PgUp/PgDn scroll, q hide, Q quit.
+
+The card shows whether a reference is in your Zotero library (looked up with zotero-paper).
 
 The panel opens on the monitor next to the one you're reading on (middle -> right,
 right -> middle, left -> middle; one monitor -> right edge) and hides in the scratchpad.
@@ -65,8 +68,9 @@ TERMINALS = {  # each sets the app_id/class to "ref-panel" so sway can float and
     "wezterm": ["wezterm", "start", "--class", "ref-panel", "--"],
 }
 
-KEYS = {"n": "next", "p": "prev", "b": "bib", "\t": "ref", "o": "url", "\x1bo": "libkey", "v": "viewer"}
-FOOTER = "n/p cite  b bib  ⇥ ref  o url  A-o libkey  v viewer  j/k scroll  q hide  Q quit"
+KEYS = {"n": "next", "p": "prev", "b": "bib", "\t": "ref", "\n": "open", "\r": "open", "o": "url",
+        "\x1bo": "libkey", "v": "viewer"}
+FOOTER = "n/p cite  b bib  ⇥ ref  ⏎ paper  o url  A-o libkey  v viewer  j/k scroll  q hide  Q quit"
 
 
 def load_config():
@@ -126,10 +130,12 @@ def save_state(s):
 
 
 def panel_pid():
+    """The running panel's pid. Checks it really is a panel: a panel closed with its window
+    leaves its pid file behind, and that pid may since belong to another process."""
     try:
         pid = int(PIDFILE.read_text())
-        os.kill(pid, 0)
-        return pid
+        cmd = Path(f"/proc/{pid}/cmdline").read_bytes()
+        return pid if b"--serve" in cmd and b"ref-panel" in cmd else None
     except (OSError, ValueError):
         return None
 
@@ -208,28 +214,86 @@ def zathura_for(s):
     if not pdf or not Path(pdf).exists():
         status(f"document not found: {pdf}")
         return None
+    pid, bus = launch_zathura(pdf)
+    if not bus:
+        return None
+    s["zathura"] = bus
+    s["_opened_pid"] = pid  # highlight() focuses it instead of keeping the panel focused
+    return bus
+
+
+def launch_zathura(pdf):
+    """Open pdf in a new zathura on the monitor you were reading on; wait until it's loaded.
+    -> (pid, bus name) or (pid, None)."""
     status(f"opening {Path(pdf).name} in zathura…", 3)
     out = reading_output(wm_json("get_outputs") or [])
     if out:
         wm(f'focus output "{out}"')  # so the new window maps there, not behind the panel
-    proc = subprocess.Popen(["zathura", pdf], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+    proc = subprocess.Popen(["zathura", str(pdf)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL, start_new_session=True)
     want, deadline = f"org.pwmt.zathura.PID-{proc.pid}", time.time() + 15
-    bus = None
+    pdf = str(Path(pdf).resolve())
     while time.time() < deadline and proc.poll() is None:
         names = zathura_names()
         cands = [want] if want in names else names
         bus = next((n for n in cands if zathura_file(n) == pdf), None)
         if bus:
-            break
+            log(f"opened {pdf} in {bus} on {out}")
+            return proc.pid, bus
         time.sleep(0.15)
-    if not bus:
-        status(f"zathura didn't open {Path(pdf).name}")
-        return None
-    s["zathura"] = bus
-    s["_opened_pid"] = proc.pid  # highlight() focuses it instead of keeping the panel focused
-    log(f"opened {pdf} in {bus} on {out}")
-    return bus
+    status(f"zathura didn't open {Path(pdf).name}")
+    return proc.pid, None
+
+
+def open_paper(pdf):
+    """Focus a zathura already showing pdf, else open it there and focus it."""
+    pdf = str(Path(pdf).resolve())
+    for name in zathura_names():
+        if zathura_file(name) == pdf:
+            wm(f"[pid={name.rsplit('-', 1)[1]}] focus")
+            return
+    pid, bus = launch_zathura(pdf)
+    if bus:
+        wm(f"[pid={pid}] focus")
+
+
+# ---------------------------------------------------------------- Zotero (via zotero-paper)
+
+_ZP = []
+
+
+def zotero_paper():
+    """The zotero-paper module: next to this script or on PATH (zotero-paper or zotero_paper).
+    None if it can't be found."""
+    if not _ZP:
+        from importlib.machinery import SourceFileLoader
+        here = Path(__file__).resolve().parent
+        cands = [here / n for n in ("zotero-paper", "zotero_paper")] + \
+            [Path(w) for w in map(shutil.which, ("zotero-paper", "zotero_paper")) if w]
+        path = next((c for c in cands if c.is_file()), None)
+        mod = None
+        if path is None:
+            log("zotero: zotero-paper not found next to ref-panel or on PATH")
+        else:
+            try:
+                mod = SourceFileLoader("zotero_paper", str(path)).load_module()
+            except (OSError, SyntaxError) as e:
+                log(f"zotero: can't load {path}: {e}")
+        _ZP.append(mod)
+    return _ZP[0]
+
+
+def zotero_match(ref):
+    """The reference's entry in your Zotero library, None if it isn't there,
+    or "?" if that can't be checked (zotero-paper or the Zotero database missing)."""
+    zp = zotero_paper()
+    if zp is None:
+        return "?"
+    try:
+        return zp.match_ref(ref)
+    except Exception as e:  # no database, schema change...
+        log(f"zotero: {e}")
+        return "?"
 
 
 NOFOCUS_WARNED = [False]
@@ -327,6 +391,19 @@ def act(s, action):
         open_url(url) if url else status("no URL or DOI for this reference")
     elif action == "libkey":
         open_url(f"https://libkey.io/{doi_of(ref)}") if doi_of(ref) else status("no DOI for LibKey")
+    elif action == "open":
+        zot = s.setdefault("zotero", {})
+        if ref["id"] not in zot:
+            zot[ref["id"]] = zotero_match(ref)
+        z = zot[ref["id"]]
+        if z == "?":
+            status("can't check Zotero: zotero-paper or your Zotero database not found (see the log)")
+        elif not z:
+            status("not in your Zotero library")
+        elif not z.get("pdf"):
+            status(f"in your Zotero library ({z['how']} match), but no PDF attached")
+        else:
+            open_paper(z["pdf"])
     elif action == "viewer":
         viewer = os.path.expanduser(os.environ.get("REF_PANEL_VIEWER", ""))
         if not viewer:
@@ -366,10 +443,11 @@ def render(s, width):
         alt = ", ".join(r["id"] for r in s["alternatives"])
         out += [f"{C['warn']}GROBID and text disagree; alternative: {alt}{C['end']}", ""]
     locs = (s.get("cited_at_by_ref") or {}).get(ref["id"]) or []
-    return out + render_card(ref, width, locs, s.get("mark", -1))
+    zot = (s.get("zotero") or {}).get(ref["id"], "?")
+    return out + render_card(ref, width, locs, s.get("mark", -1), zot)
 
 
-def render_card(ref, width, locs=(), mark=-1):
+def render_card(ref, width, locs=(), mark=-1, zot="?"):
     """One reference's info; shared by the panel and the fzf preview (--card)."""
     e = ref.get("enriched") or {}
     w = max(30, width - 1)
@@ -397,7 +475,15 @@ def render_card(ref, width, locs=(), mark=-1):
 
     pages = ", ".join(f"{C['hl']}{l[0]}{C['end']}" if i == mark else str(l[0]) for i, l in enumerate(locs)) or "—"
     bib = f"   {C['dim']}(bibliography p. {ref['page']}){C['end']}" if ref.get("page") else ""
-    out += [f"{C['pages']}Cited on p.{C['end']} {pages}{bib}", ""]
+    out.append(f"{C['pages']}Cited on p.{C['end']} {pages}{bib}")
+    if zot != "?":  # "?" = not looked up (e.g. an old panel state)
+        if not zot:
+            out.append(f"{C['meta']}Zotero{C['end']}     {C['dim']}not in your library{C['end']}")
+        elif zot.get("pdf"):
+            out.append(f"{C['meta']}Zotero{C['end']}     ✓ in your library ({zot['how']} match)  ·  ⏎ opens the PDF")
+        else:
+            out.append(f"{C['meta']}Zotero{C['end']}     ✓ in your library ({zot['how']} match), no PDF attached")
+    out.append("")
 
     if e.get("tldr"):
         section("TL;DR", "auth", e["tldr"])
@@ -432,16 +518,21 @@ def wm_json(kind):
 
 def install_rules():
     """New panel windows start in the scratchpad, so they never flash on the wrong monitor;
-    place() then shows and positions them in one command. Added once per sway session."""
-    flag, sock = RUN / "rules-installed", os.environ.get("SWAYSOCK", "")
+    place() then shows and positions them in one command. Added once per sway session.
+    The rule's commands must be quoted: unquoted, swaymsg runs everything after the first
+    comma right away, on the focused window."""
+    flag, sock = RUN / "rules-installed-v2", os.environ.get("SWAYSOCK", "")
     if flag.exists() and flag.read_text() == sock:
         return
     ok = True
     for crit in ('app_id="^ref-panel$"', 'class="^ref-panel$"'):
-        ok &= wm(f"for_window [{crit}] floating enable, mark --add {MARK}, move scratchpad") is not None
+        out = wm(f'for_window [{crit}] "floating enable, mark --add {MARK}, move scratchpad"')
+        ok &= out is not None and '"success": false' not in out and out.count('"success"') == 1
     if ok:
         RUN.mkdir(parents=True, exist_ok=True)
         flag.write_text(sock)
+    else:
+        log("install_rules: sway didn't take the rules as one command each; not marking as installed")
 
 
 def walk(tree):
@@ -455,42 +546,50 @@ def walk(tree):
         stack += [(c, out) for c in n.get("nodes", []) + n.get("floating_nodes", [])]
 
 
-def panel_pids():
-    """The terminal's pid and the panel's ancestors (whichever process owns the window)."""
-    pids = set()
-    for f in ("termpid", "pid"):
-        try:
-            pids.add(int((RUN / f).read_text()))
-        except (OSError, ValueError):
-            pass
-    pid = panel_pid()
-    for _ in range(4):
+def own_ancestors():
+    """Our own process chain: when C-r runs us, it includes the zathura you're reading in."""
+    pids, pid = set(), os.getpid()
+    for _ in range(8):
         try:
             pid = int(Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[1])
-            pids.add(pid)
         except (OSError, ValueError, IndexError):
             break
-    pids.discard(1)
+        if pid <= 1:
+            break
+        pids.add(pid)
     return pids
 
 
-def is_panel(n, pids):
-    if n.get("type") not in ("con", "floating_con"):
-        return False
-    wp = n.get("window_properties") or {}
-    return (MARK in (n.get("marks") or []) or "ref-panel" in (wp.get("class"), n.get("app_id"))
-            or (n.get("pid") is not None and n.get("pid") in pids))
-
-
 def find_panel(wait=0.0):
-    """-> (panel node, its output, all nodes); node is None if not found within `wait` s."""
-    deadline, pids = time.time() + wait, panel_pids()
+    """-> (panel node, its output, all nodes); node is None if not found within `wait` s.
+    The panel is recognised by the app_id/class its terminal sets ("ref-panel"), or as a last
+    resort by the terminal's exact pid (for terminals that can't set an app_id). A window of our own
+    process chain (the zathura that ran C-r) is never taken for the panel."""
+    deadline, exclude = time.time() + wait, own_ancestors()
     while True:
         nodes = list(walk(wm_json("get_tree") or {}))
-        panel = next(((n, o) for n, o in nodes if is_panel(n, pids)), None)
+        try:
+            termpid = int((RUN / "termpid").read_text())
+        except (OSError, ValueError):
+            termpid = None
+        wins = [(n, o) for n, o in nodes if n.get("type") in ("con", "floating_con")
+                and (n.get("app_id") is not None or n.get("window_properties"))
+                and n.get("pid") not in exclude]
+        named = lambda n: "ref-panel" in (n.get("app_id"), (n.get("window_properties") or {}).get("class"))
+        panel, how = None, None
+        # not by mark: a mark can end up on the wrong window, and then that window gets moved
+        for test, label in ((named, "app_id"),
+                            (lambda n: termpid is not None and n.get("pid") == termpid, "pid")):
+            panel = next(((n, o) for n, o in wins if test(n)), None)
+            if panel:
+                how = label
+                break
         if panel or time.time() >= deadline:
-            if panel and MARK not in (panel[0].get("marks") or []):
-                wm(f'[con_id={panel[0]["id"]}] mark --add {MARK}')
+            if panel:
+                if how != "app_id":
+                    log(f"find_panel: con {panel[0]['id']} by {how} (app_id={panel[0].get('app_id')})")
+                if MARK not in (panel[0].get("marks") or []):
+                    wm(f'[con_id={panel[0]["id"]}] mark --add {MARK}')  # moves a stray mark off any other window
             return (*panel, nodes) if panel else (None, None, nodes)
         time.sleep(0.05)
 
@@ -526,7 +625,7 @@ def place(force, found=None, wait=4.0):
     node, panel_output, nodes = found if found and found[0] is not None else find_panel(wait)
     outputs = wm_json("get_outputs")
     if node is None or not outputs:
-        log(f"place: panel window not found (pids={sorted(panel_pids())})")
+        log("place: panel window not found")
         return
     foc = next(((n, o) for n, o in nodes if n.get("focused")), (None, None))
     focused = foc[0]["id"] if foc[0] and foc[0]["id"] != node["id"] and \
@@ -552,7 +651,7 @@ def toggle():
     """Hidden -> show it; visible -> hide it in the scratchpad."""
     node, output, nodes = find_panel()
     if node is None:
-        log(f"toggle: panel window not found (pids={sorted(panel_pids())})")
+        log("toggle: panel window not found")
     elif output == SCRATCH:
         place(force=True, found=(node, output, nodes))
     else:
@@ -628,6 +727,7 @@ def lookup(pdf_arg, text=None):
         return
     data = json.loads(r.stdout)
     data.update(cur=0, mark=-1, version=version)  # re-run instead of toggling after an update
+    data["zotero"] = {r["id"]: zotero_match(r) for r in data["refs"]}
     log(f"lookup: {data['refs'][0]['id']} style={data.get('style')} zathura={data.get('zathura')} "
         f"locations={ {k: len(v) for k, v in (data.get('cited_at_by_ref') or {}).items()} }")
     save_state(data)
@@ -654,6 +754,7 @@ def serve():
     signal.signal(signal.SIGUSR1, repaint)
     signal.signal(signal.SIGWINCH, repaint)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    signal.signal(signal.SIGHUP, lambda *_: sys.exit(0))  # window closed: still remove the pid file
     fd = sys.stdin.fileno()
     old = termios.tcgetattr(fd)
     tty.setcbreak(fd)
@@ -724,8 +825,11 @@ def card(a):
         meta = json.loads(Path(a.grobid_meta).expanduser().read_text())
         locs = [[m["p"], m["x"], m["y"], m["x"] + m["w"], m["y"] + m["h"]]
                 for m in meta.get("refMarkers", []) if m.get("id") == a.id]
-        pos = next((r.get("pos") or [] for r in meta.get("refBibs", []) if r.get("id") == a.id), [])
-    ref = {"id": a.id, "enriched": e, "page": pos[0]["p"] if pos else None}
+        bib = next((r for r in meta.get("refBibs", []) if r.get("id") == a.id), {})
+        pos, url = bib.get("pos") or [], bib.get("url")
+    else:
+        url = None
+    ref = {"id": a.id, "enriched": e, "page": pos[0]["p"] if pos else None, "url": url}
     mark = a.mark
     if a.mark_file:  # read on every preview refresh, so the highlight follows C-A-n/p
         try:
@@ -733,7 +837,7 @@ def card(a):
         except (OSError, ValueError, TypeError, AttributeError):
             mark = -1
     width = int(os.environ.get("FZF_PREVIEW_COLUMNS") or shutil.get_terminal_size().columns)
-    print("\n".join(render_card(ref, width, locs, mark)))
+    print("\n".join(render_card(ref, width, locs, mark, zotero_match(ref))))
 
 
 def main():
@@ -742,7 +846,7 @@ def main():
     g = ap.add_mutually_exclusive_group(required=True)
     g.add_argument("--lookup", metavar="PDF", help="a path or a Zotero item key")
     ap.add_argument("--text", help="look up this text instead of the selection (with --lookup)")
-    g.add_argument("--do", choices=[*KEYS.values(), "toggle", "close"])
+    g.add_argument("--do", choices=[*dict.fromkeys(KEYS.values()), "toggle", "close"])
     g.add_argument("--serve", action="store_true")
     g.add_argument("--card", action="store_true", help="print one reference (fzf preview)")
     ap.add_argument("--id", help="reference id, e.g. b3 (with --card)")
