@@ -196,7 +196,6 @@
   :config
   ;; Add a glyph for hypothesis links
   (add-to-list 'nerd-icons-url-alist '("^\\(https?://\\)?\\(www\\.\\)?hyp\\.is" nerd-icons-mdicon "nf-md-alpha_h_box"))
-  (add-to-list 'nerd-icons-url-alist '("^link-handler://" nerd-icons-mdicon "nf-md-alpha_h_box"))
   (unless (package-installed-p 'nerd-icons)
     (nerd-icons-install-fonts))
   )
@@ -1230,19 +1229,19 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
                  (char-after))))))
 
   (aas-set-snippets 'laas-mode
-    ;; set condition!
-    ;; :cond #'my/tex-nonmathp
-    :cond #'my/nonmath-standalone-dm-p
-    "dm" '(yas "\\[
+                    ;; set condition!
+                    ;; :cond #'my/tex-nonmathp
+                    :cond #'my/nonmath-standalone-dm-p
+                    "dm" '(yas "\\[
                                    `(save-excursion (previous-line)(make-string (current-indentation) ?\s))`$0
                                 \\] ")
-    :cond #'texmathp ; expand only while in math
-    "t=" "\\triangleq"
-    "Sum" '(yas "\\sum\\limits_{$1}^{$2} $0")
-    "Prod" '(yas "\\prod\\limits_{$1}^{$2} $0")
-    ;; add accent snippets
-    :cond #'laas-object-on-left-condition
-    "qq" (lambda () (interactive) (laas-wrap-previous-object "sqrt")))
+                    :cond #'texmathp ; expand only while in math
+                    "t=" "\\triangleq"
+                    "Sum" '(yas "\\sum\\limits_{$1}^{$2} $0")
+                    "Prod" '(yas "\\prod\\limits_{$1}^{$2} $0")
+                    ;; add accent snippets
+                    :cond #'laas-object-on-left-condition
+                    "qq" (lambda () (interactive) (laas-wrap-previous-object "sqrt")))
   )
 
 ;; Used to insert latex environments and math templates
@@ -1379,7 +1378,6 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
   (use-package org-ql) ;; Needed by org-sidebar
   (use-package org-sidebar)
   (require 'ol-man)
-  (require 'ol-link-handler)
   (require 'my-nodes) ;; Utility functions
 
   (use-package universal-sidecar
@@ -1492,11 +1490,29 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
     :config
     (add-to-list 'universal-sidecar-sections 'org-citar-section t))
 
+  (defun my/org-open-in-terminal-editor (file &optional link)
+    "Open FILE in $EDITOR inside a detached $TERMINAL, jumping to ::LINE if given."
+    (let* ((path (expand-file-name file))
+           (dir  (file-name-directory path))
+           (term (or (getenv "TERMINAL") "kitty"))
+           (editor (or (getenv "EDITOR") "nvim"))
+           (line (and link
+                      (string-match "::\\([0-9]+\\)\\'" link)
+                      (match-string 1 link))))
+      (apply #'call-process term nil 0 nil
+             "--directory" dir "--detach" "-e"
+             (append (split-string-shell-command editor)
+                     (when line (list (concat "+" line)))
+                     (list path)))))
 
   ;; Use mailcap software for power point files
-  (add-to-list 'org-file-apps '("\\.pptx\\'" . system))
-  (add-to-list 'org-file-apps '("\\.pdf::\\([0-9]+\\)\\'" . "zathura --page=%1 %s"))
-  (add-to-list 'org-file-apps '("\\.pdf\\'" . "xdg-open %s"))
+  (setq org-file-apps
+        '(("\\.org\\'" . emacs)
+          ("\\.pptx\\'" . system)
+          ("\\.pdf::\\([0-9]+\\)\\'" . "zathura --page=%1 %s")
+          ("\\.pdf\\'" . "xdg-open %s")
+          (directory   . emacs)          ; keep dired for directory links
+          (t           . my/org-open-in-terminal-editor)))
   (setf (alist-get 'system org-file-apps-gnu) "xdg-open %s")
 
   (defun my/update-org-level-face ()
@@ -2254,10 +2270,6 @@ Shows the list and asks before deleting. Files go to the system trash."
     :config
     (org-link-beautify-mode 1)
 
-    (when-let* ((fn (org-link-get-parameter "link-handler" :preview)))
-      (dolist (type '("tb" "gls"))
-        (org-link-set-parameters type :preview fn)))
-
     ;; Beautify files
     (use-package boxquote
       :ensure t)
@@ -2468,7 +2480,6 @@ Delete leftover previews from half-edited links inside the span."
       "Return custom icons for some link types, nil for the rest."
       (let ((path (org-element-property :path link)))
         (pcase (org-element-property :type link)
-          ("link-handler" (nerd-icons-faicon "nf-fa-link"))
           ("tb"           (nerd-icons-flicon "nf-linux-thunderbird"))
           ("gls"          (nerd-icons-mdicon "nf-md-book_search"))
           ;; Strip "::44" so the extension decides the icon (pdf, epub, djvu...)
@@ -2532,7 +2543,7 @@ Delete leftover previews from half-edited links inside the span."
      ;; In the agenda buffer (e.g. redraw after clock-in): follow the line's marker.
      ((and (derived-mode-p 'org-agenda-mode) (org-get-at-bol 'org-hd-marker))
       (org-with-point-at (org-get-at-bol 'org-hd-marker)
-        (my/top-heading-title)))
+                         (my/top-heading-title)))
      ;; Time-grid lines and anything else.
      (t "")))
   (defun my/org-agenda-s-or-d-prefix ()
@@ -3392,13 +3403,13 @@ Handles `org-marker' candidates (consult-org-heading), grep candidates
     "Insert a link to heading TARGET: ID, then CUSTOM_ID, then ::*Heading."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                (my/org--link-string nil buf)))))
+                                 (my/org--link-string nil buf)))))
 
   (defun my/embark-org-insert-custom-id-link (target)
     "Insert a link to heading TARGET: ID, then CUSTOM_ID (created if missing)."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                (my/org--link-string t buf)))))
+                                 (my/org--link-string t buf)))))
 
   (defun my/embark-org--heading-marker (target)
     "Return a marker for the Org heading TARGET.

@@ -368,24 +368,10 @@ vim.api.nvim_create_augroup("user_markdown", {
 })
 
 -- Yank org links to files
-_G.encodeChar = function(chr) return string.format("%%%X", string.byte(chr)) end
-
-_G.encodeString = function(str)
-  local output, _ = string.gsub(str, "[^%w]", encodeChar)
-  return output
-end
-
 _G.YankOrgLink = function()
   local r, _ = unpack(vim.api.nvim_win_get_cursor(0))
-  local cmd = '"${TERMINAL}" --directory "'
-    .. vim.fn.expand "%:p:h"
-    .. '" --detach -e "${EDITOR}" +'
-    .. r
-    .. ' "'
-    .. vim.fn.expand "%:t"
-    .. '"'
-  local encoded_org_link = "[[" .. "link-handler://" .. encodeString(cmd) .. "][" .. vim.fn.expand "%:t" .. "]]"
-  vim.fn.setreg("+", encoded_org_link)
+  local link = "[[" .. "file:" .. vim.fn.expand "%:p" .. "::" .. r .. "][" .. vim.fn.expand "%:t" .. "]]"
+  vim.fn.setreg("+", link)
 end
 vim.api.nvim_create_user_command("YankOrgLink", _G.YankOrgLink, {})
 

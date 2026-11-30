@@ -258,7 +258,7 @@ def yank_chapters_as_tasks():
     for index, chapter in enumerate(chapters):
         encoded_command = quote(f'open_document "{file_name}" {chapter[2]}', safe="")
         link_name = f"{file_name}, page {chapter[2]}"
-        org_url = f"[[link-handler://{encoded_command}][{link_name}]]"
+        org_url = f"[[doc:{file_name}::{chapter[2]}][{link_name}]]"
         tasks += f"** TODO Read {chapter[1]} chapter ({index})\n{org_url}\n"
 
     pc.copy(tasks)
