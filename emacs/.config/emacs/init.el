@@ -300,7 +300,6 @@ transclusion is refreshed on save or when the buffer is closed."
 (use-package elec-pair
   :ensure nil
   :hook (emacs-lisp-mode . (lambda ()
-                             ;; setq-local, otherwise this leaks into every buffer
                              (setq-local electric-pair-preserve-balance t)))
   :custom
   (electric-pair-preserve-balance nil)
@@ -310,12 +309,17 @@ transclusion is refreshed on save or when the buffer is closed."
   ;; ---------- Case 1: don't pair when text follows the cursor ----------
   (defun my/ignore-elec-pairs (c)
     "Return non-nil to inhibit pairing of C.
-Called after C has been inserted, so `following-char' is the char after it."
+Called after C has been inserted, so `following-char' is the char after it
+and (char-before (1- (point))) is the char before it."
     (or
      ;; no $ pairing inside org src blocks
      (and (eq c ?$)
           (derived-mode-p 'org-mode)
           (org-in-src-block-p))
+     ;; a quote typed right after a word char is a closing quote / apostrophe
+     (and (or (eq (char-syntax c) ?\") (eq c ?'))
+          (let ((prev (char-before (1- (point)))))
+            (and prev (memq (char-syntax prev) '(?w ?_)))))
      ;; only pair if followed by eol, whitespace, a closer, punctuation or a quote
      (not (or (eolp)
               (memq (char-syntax (following-char)) '(?\s ?\) ?. ?\"))))))
@@ -338,6 +342,19 @@ Called after C has been inserted, so `following-char' is the char after it."
                (save-excursion (insert "$")))
       (call-interactively #'self-insert-command)))
 
+  (defun my/org-quote ()
+    "Insert ', pairing it according to `my/ignore-elec-pairs'."
+    (interactive)
+    (if (and (eq (char-after) ?')
+             (not (bolp))
+             (not (eq (char-syntax (char-before)) ?\s)))
+        ;; closing an existing pair: step over it
+        (forward-char)
+      (call-interactively #'self-insert-command)
+      (unless (or (org-in-src-block-p)
+                  (my/ignore-elec-pairs ?'))
+        (save-excursion (insert "'")))))
+
   (defun my/org-return ()
     "Open $$|$$ into a three-line display-math block, else `org-return'."
     (interactive)
@@ -354,7 +371,9 @@ Called after C has been inserted, so `following-char' is the char after it."
   (with-eval-after-load 'org
     (modify-syntax-entry ?$ "\"" org-mode-syntax-table)
     (define-key org-mode-map (kbd "$")   #'my/org-dollar)
-    (define-key org-mode-map (kbd "RET") #'my/org-return)))
+    (define-key org-mode-map (kbd "'")   #'my/org-quote)
+    (define-key org-mode-map (kbd "RET") #'my/org-return))
+  )
 
 
 (use-package flycheck)
