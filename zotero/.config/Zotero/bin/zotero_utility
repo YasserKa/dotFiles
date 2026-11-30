@@ -1,906 +1,786 @@
 #!/usr/bin/env bash
-# Zotero utility:
-# - Import to zotero from various sources to a collection
-# - Get a paper's DOI or title
-# - Search for papers
-# - Focus entry in zotero
+# Zotero utility: a shell interface to a running Zotero instance (through a JS
+# bridge listening on 127.0.0.1:8080).
 #
-# Arguments:
-#   zotero_utility [import|get_metadata|search|focus_entry] args
+# Usage:
+#   zotero_utility import [--collection_name NAME | --recent] [--add_org_entry]
+#                         [--html-from-browser] SOURCE
+#       Import SOURCE (file path, URL, DOI/ISBN/PMID string) into a collection.
+#       Without --collection_name/--recent the collection is picked with fzf.
+#       The citation key is copied to the clipboard.
 #
-#   import:
-#   --collection_name <collection_name>: Colletion name (optional)
-#   or
-#   --recent: Import to the collection that was imported before (optional)
-#   or
-#   --add_org_entry: Adds entry to org mode
-#   <SOURCE>: URL or path to paper
+#   zotero_utility get_metadata DOI|title SOURCE
+#       Print the DOI or title of a file or URL.
 #
-#   get_metadata:
-#   $1: [DOI|title]
-#   $2: SOURCE: URL or path to paper
+#   zotero_utility search
+#       Fuzzy-search every entry; open documents, links, notes, etc.
 #
-#   focus_entry:
-#   $1: File path
+#   zotero_utility focus_entry FILE_PATH
+#       Select the entry owning an attachment file in Zotero.
 #
-# Dependencies: zotero, netcat
+#   zotero_utility focus_item ITEM_ID | open_note CITATION_KEY
+#       Used internally by the search key bindings.
+#
+# Dependencies: zotero (+ Better BibTeX), netcat, jq, fzf, fre, curl,
+#               inotify-tools, dunst, i3, emacsclient
 
-get_collection_id_from_name() {
-	local -r COLLECTION_NAME="$1"
+set -o pipefail
 
-	script='
-  (async function () {
-let collections = Zotero.Collections.getLoaded()
-let collectionId = 0
-for (let collection of collections) {
-  if (collection.name == "'"$COLLECTION_NAME"'") {
-    collectionId = collection.id;
-    break;
+readonly BRIDGE_HOST=127.0.0.1
+readonly BRIDGE_PORT=8080
+readonly TRANSLATION_SERVER="http://remote:1969"
+readonly CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}"
+readonly DATA_DIR="${XDG_DATA_HOME:-$HOME/.local/share}"
+readonly CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
+readonly REFS_DIR="$CACHE_DIR/papers_references"
+readonly RECENT_COLLECTION_FILE="$DATA_DIR/zotero_recent_collection_id"
+readonly READING_COLLECTION="To_Read" # never remembered as the "recent" collection
+readonly FRE_COLLECTIONS="zotero_collection"
+readonly FRE_ITEMS="zotero_items"
+# Nerd Font glyphs shown in front of titles in search (swap in your own).
+readonly PDF_ICON=$'\uf1c1'
+readonly REFS_ICON=$'\U000f01bc'
+
+SELF="$(realpath -- "${BASH_SOURCE[0]}")"
+WORKDIR=""     # per-run scratch directory, removed on exit
+WATCHER_PID="" # background job waiting for enriched references
+ZOTERO_CONDITION=""
+
+# ---------------------------------------------------------------------------
+# Generic helpers
+# ---------------------------------------------------------------------------
+
+notify_user() { dunstify "$1"; }
+
+is_url() { [[ $1 =~ ^https?:// ]]; }
+
+# JSON-encode a string with every non-ASCII character escaped, so arbitrary
+# paths/URLs/titles (quotes, em-dashes, ...) can be embedded safely in JS.
+to_json() { jq -anc --arg s "$1" '$s'; }
+
+cleanup() {
+	stop_reference_watcher
+	[[ -n $WORKDIR ]] && rm -rf -- "$WORKDIR"
+}
+
+# ---------------------------------------------------------------------------
+# Zotero JS bridge
+# ---------------------------------------------------------------------------
+
+# Helpers available to every snippet sent to Zotero.
+read -r -d '' JS_PRELUDE <<'JS'
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Poll fn() until it returns something truthy; return that value, or null on timeout.
+async function waitFor(fn, timeoutMs, intervalMs = 100) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const value = await fn();
+    if (value) return value;
+    await sleep(intervalMs);
   }
+  return null;
 }
 
-result=collectionId.toString()
-'
-	eval_script_return_value "$script"
-}
-
-pick_collection_id() {
-	script='
-  (async function () {
-  let libraries = await Zotero.Libraries.getAll()
-
-  let collections_str = ""
-
-  function get_collections(collections, name) {
-
-  for (let collection of collections) {
-    if (collection.hasChildCollections()) {
-      collections_str += collection.key + "\t" + name + " >> " + collection.name + "\n"
-      get_collections(collection.getChildCollections(), name + " >> " + collection.name)
-    } else {
-    collections_str += collection.key + "\t" + name + " >> " + collection.name +"\n"
+function getZoteroPane() {
+  for (const win of Zotero.getMainWindows()) {
+    if (win.ZoteroPane) return win.ZoteroPane;
   }
-}
-return collections_str
-}
-
-let collections = await Zotero.Collections.getLoaded()
-
-for (let library of libraries) {
-  let collections = await Zotero.Collections.getByLibrary(library.id)
-  collections_str += get_collections(collections, library.name)
+  throw new Error("No Zotero window found");
 }
 
-result = collections_str
-'
-
-	result="$(eval_script_return_value "$script")"
-
-	result="$(command cat <(fre --store_name "$FRE_NAME" --sorted | grep -Fx -f <(echo "$result")) <(echo "$result" | grep -Fvx -f <(fre --store_name "$FRE_NAME" --sorted)))"
-	result="${result//>>/\\033[36m>>\\033[0m}"
-
-	TMP_FILE="$(mktemp -t "tmp_XXX")"
-	readonly TMP_FILE
-
-	trap 'rm $TMP_FILE' RETURN
-
-	IFS='' read -r -d '' cmd <<EOF
-  printf "$result" |  fzf --ansi --with-nth '{2..}' --preview-window hidden >| '${TMP_FILE}'
-EOF
-
-	eval_interactive_cmd --floating "$cmd"
-
-	[[ -s "$TMP_FILE" ]] || exit 0
-
-	fre --store_name "$FRE_NAME" --add "$(cat "$TMP_FILE")"
-	collection_key="$(<"$TMP_FILE" cut -d $'\t' -f 1)"
-
-	script='
-(async function () {
-let libraryId = await Zotero.Libraries.getAll()[0].id
-
-let collectionId = await Zotero.Collections.getByLibraryAndKey(libraryId, "'"$collection_key"'").id
-
-result=collectionId.toString()
-'
-	eval_script_return_value "$script"
-}
-
-import_source() {
-	local TMP_FILE_RECENT_COLLECTION_ID="$XDG_DATA_HOME/zotero_recent_collection_id"
-	local COLLECTION_NAME RECENT SOURCE ADD_ORG_ENTRY USE_BROWSER_HTML
-
-	while :; do
-		case $1 in
-			--collection_name)
-				COLLECTION_NAME="$2"
-				shift
-				;;
-			--html-from-browser)
-				USE_BROWSER_HTML="true"
-				;;
-			--recent)
-				RECENT="true"
-				;;
-			--add_org_entry)
-				ADD_ORG_ENTRY="true"
-				;;
-			*)
-				# Could be changed to remove em-dashes
-				SOURCE="$1"
-				break
-				;;
-		esac
-		shift
-	done
-
-	declare -r FRE_NAME="zotero_collection"
-
-	(
-		CACHE_PAPER_REFERENCES_PATH="$(inotifywait --timeout 60 -e create,moved_to --format '%w%f' "$XDG_CACHE_HOME/papers_references/")" &&
-			inotifywait --timeout $((60 * 20)) --format '%w%f' "${CACHE_PAPER_REFERENCES_PATH}" --include "references_enriched.json" &&
-			dunstify "Enriched paper references" || dunstify "Couldn't fetch paper document or enrich it"
-	) &
-	CACHE_PAPER_PID=$!
-
-	if [[ "$RECENT" == "true" ]]; then
-		# Use most recent file
-		source "$TMP_FILE_RECENT_COLLECTION_ID"
-	elif [[ -n "$COLLECTION_NAME" ]]; then
-		declare -r COLLECTION_ID="$(get_collection_id_from_name "$COLLECTION_NAME")"
-	else # Pick interactively
-		declare -r COLLECTION_ID="$(pick_collection_id)"
-	fi
-	# Don't track reading collection
-	[[ -n "$COLLECTION_ID" && "$COLLECTION_NAME" != "To_Read" ]] && declare -p COLLECTION_ID >|"$TMP_FILE_RECENT_COLLECTION_ID"
-
-	[[ -z "$COLLECTION_ID" ]] && exit 0
-
-	# --- Dedupe check, once, before any branch ---
-	local IDENTIFIERS EXISTING_ITEM_ID
-	IDENTIFIERS="$(eval_script_return_value '
-(async function () {
-  let ids = Zotero.Utilities.Internal.extractIdentifiers("'"$SOURCE"'");
-  // Only keep identifier types Zotero.Translate.Search can resolve.
-  // arXiv (and anything else not in this list) is intentionally dropped here,
-  // so it falls through to the web-translator branch below.
-  let supported = ids.filter(id => id.DOI || id.ISBN || id.PMID);
-  result = JSON.stringify(supported);
-')"
-
-	EXISTING_ITEM_ID="$(eval_script_return_value '
-(async function () {
-  let identifiers = '"$IDENTIFIERS"';
-
-  async function findExistingItemByIdentifier(identifiers) {
-    for (let id of identifiers) {
-      let itemID = null;
-
-      if (id.DOI) {
-        let search = new Zotero.Search();
-        search.libraryID = Zotero.Libraries.userLibraryID;
-        search.addCondition("DOI", "is", id.DOI);
-        let ids = await search.search();
-        if (ids.length > 0) itemID = ids[0];
-      }
-      else if (id.ISBN) {
-        let search = new Zotero.Search();
-        search.libraryID = Zotero.Libraries.userLibraryID;
-        search.addCondition("ISBN", "is", id.ISBN);
-        let ids = await search.search();
-        if (ids.length > 0) itemID = ids[0];
-      }
-      else if (id.arXiv) {
-        let search = new Zotero.Search();
-        search.libraryID = Zotero.Libraries.userLibraryID;
-        search.addCondition("archiveID", "contains", id.arXiv);
-        let ids = await search.search();
-        if (ids.length > 0) itemID = ids[0];
-      }
-      else if (id.PMID) {
-        let search = new Zotero.Search();
-        search.libraryID = Zotero.Libraries.userLibraryID;
-        search.addCondition("extra", "contains", "PMID: " + id.PMID);
-        let ids = await search.search();
-        if (ids.length > 0) itemID = ids[0];
-      }
-      else if (id.adsBibcode) {
-        let search = new Zotero.Search();
-        search.libraryID = Zotero.Libraries.userLibraryID;
-        search.addCondition("extra", "contains", id.adsBibcode);
-        let ids = await search.search();
-        if (ids.length > 0) itemID = ids[0];
-      }
-
-      if (itemID) return itemID;
-    }
+function citationKey(itemID) {
+  try {
+    const entry = Zotero.BetterBibTeX.KeyManager.get(itemID);
+    return (entry && entry.citationKey) || null;
+  } catch (e) {
     return null;
   }
-
-  let itemID = await findExistingItemByIdentifier(identifiers);
-  result = itemID ? itemID.toString() : "";
-')"
-
-	if [[ -n "$EXISTING_ITEM_ID" ]]; then
-		# Found a dupe - just make sure it's in the target collection and return its key
-		results="$(eval_script_return_value '
-(async function () {
-  let item = await Zotero.Items.getAsync('"$EXISTING_ITEM_ID"');
-  if (!item.getCollections().includes('"$COLLECTION_ID"')) {
-    item.addToCollection('"$COLLECTION_ID"');
-    await item.saveTx();
-  }
-
-  function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-  async function waitForCondition(conditionFn, timeoutMs, pollIntervalMs = 100) {
-    const startTime = Date.now();
-    while (true) {
-      if (conditionFn()) break;
-      if (Date.now() - startTime > timeoutMs) break;
-      await sleep(pollIntervalMs);
-    }
-  }
-
-  await waitForCondition(
-    () => Zotero.BetterBibTeX.KeyManager.get(item.id) && Zotero.BetterBibTeX.KeyManager.get(item.id).citationKey,
-    15000
-  );
-  let entry = Zotero.BetterBibTeX.KeyManager.get(item.id);
-  result = (entry && entry.citationKey) || "Error: citation key not generated (existing item " + item.id + ")";
-')"
-		dunstify "Entry already exists"
-		echo "$results" | clipboard_copy
-		kill "$CACHE_PAPER_PID"
-		return 0
-	elif [[ -f "$SOURCE" ]]; then
-		# Attach document
-
-		# If filename contains an em-dash replace it, because JS doesn't like em-dashes
-		if [[ "$(basename "$SOURCE")" =~ [—–] ]]; then
-			OLD_SOURCE="$SOURCE"
-			SOURCE="/tmp/$(basename "$OLD_SOURCE" | sed 's/[—–]/-/g')"
-			cp -- "$OLD_SOURCE" "$SOURCE"
-		fi
-
-		# Convert to UTF-8 escape sequence (percent-encoding)
-		SOURCE=$(python3 -c "import urllib.parse; print(urllib.parse.quote(\"$SOURCE\"))")
-		import_script='
-  (async function () {
-function sleep(ms) {
-  return new Promise(resolve => setTimeout(resolve, ms));
 }
 
-async function waitForCondition(conditionFn, timeoutMs, pollIntervalMs = 100) {
-  const startTime = Date.now();
-
-  while (true) {
-    if (conditionFn()) { break; }
-
-    if (Date.now() - startTime > timeoutMs) { break; }
-
-    await sleep(pollIntervalMs);
-  }
+async function focusItem(itemID) {
+  const item = await Zotero.Items.getAsync(itemID);
+  if (!item) throw new Error("No item with ID " + itemID);
+  const pane = getZoteroPane();
+  const [collectionID] = item.getCollections();
+  if (collectionID) await pane.collectionsView.selectCollection(collectionID);
+  else await pane.collectionsView.selectLibrary(item.libraryID);
+  await pane.selectItem(item.id);
 }
-  function getZoteroPane() {
-		var windows = Zotero.getMainWindows();
-		for (let win of windows) {
-			if (win.ZoteroPane) return win.ZoteroPane
-		  }
-	  }
-    await getZoteroPane().collectionsView.selectCollection('"$COLLECTION_ID"')
 
-    let path = decodeURIComponent("'$SOURCE'");
-    items = await getZoteroPane().addAttachmentFromDialog(false, 0,[path]);
-		await waitForCondition(() => items[0].parentID, 10000);
-    await sleep(2000); // Wait for BetterBibTeX plugin to sync the item
-    result = await Zotero.BetterBibTeX.KeyManager.get(items[0].parentID).citationKey
-  '
+// Attachment stored at .../storage/<KEY>/<file>, or null.
+async function attachmentByStorageKey(path) {
+  const match = path.match(/\/storage\/([A-Z0-9]{8})\//);
+  if (!match) return null;
+  const id = await Zotero.DB.valueQueryAsync("SELECT itemID FROM items WHERE key = ?", [match[1]]);
+  const item = id && (await Zotero.Items.getAsync(id));
+  return item && item.isAttachment() ? item : null;
+}
 
-		results="$(eval_script_return_value "$import_script")"
-	elif [[ "$IDENTIFIERS" != "[]" && -n "$IDENTIFIERS" ]]; then
-		# shellcheck disable=2016
-		import_script='
-  (async function () {
-  let identifiers = '"$IDENTIFIERS"';
+async function loadDocument(htmlPath, url) {
+  const html = await Zotero.File.getContentsAsync(htmlPath);
+  const doc = new DOMParser().parseFromString("<html>" + html + "</html>", "text/html");
+  return Zotero.HTTP.wrapDocument(doc, url);
+}
 
-  function sleep(ms) { return new Promise(resolve => setTimeout(resolve, ms)); }
-  async function waitForCondition(conditionFn, timeoutMs, pollIntervalMs = 100) {
-    const startTime = Date.now();
-    while (true) {
-      if (conditionFn()) break;
-      if (Date.now() - startTime > timeoutMs) break;
-      await sleep(pollIntervalMs);
-    }
-  }
+// Run a translator into a collection and return the saved parent item's ID as
+// soon as it is in the database. translate() itself only settles once
+// attachments/full text are fetched (minutes on slow resolvers), so it is not awaited.
+async function translateInto(translate, collectionID, timeoutMs) {
+  const libraryID = Zotero.Collections.get(collectionID).libraryID;
+  let savedID = null;
+  let failure = null;
 
-  async function getCitationKey(itemID, timeoutMs) {
-    await waitForCondition(
-      () => Zotero.BetterBibTeX.KeyManager.get(itemID) && Zotero.BetterBibTeX.KeyManager.get(itemID).citationKey,
-      timeoutMs
-    );
-    let entry = Zotero.BetterBibTeX.KeyManager.get(itemID);
-    return (entry && entry.citationKey) || null;
-  }
-
-
-    let translate = new Zotero.Translate.Search();
-    translate.setSearch(identifiers);
-
-    let translators = await translate.getTranslators();
-    if (translators.length == 0) {
-      result = "Error: No search translators available for identifier";
-    } else {
-      translate.setTranslator(translators[0].translatorID);
-
-      let savedItem = null;
-      translate.setHandler("itemDone", function (obj, item) {
-        if (!savedItem) savedItem = item;
-      });
-
-      translate.translate({
-        libraryID: Zotero.Libraries.userLibraryID,
-        collections: ['"$COLLECTION_ID"'],
-      }).catch(function (e) {
-        Zotero.debug("zotero_utility: translate() attachment/fulltext step failed: " + e);
-      });
-
-      await waitForCondition(() => savedItem, 20000);
-
-      if (!savedItem) {
-        result = "Error: Entry not added (timed out waiting for item metadata)";
-      } else {
-        let key = await getCitationKey(savedItem.id, 15000);
-        result = key || "Error: citation key not generated";
-      }
-    }
-'
-		results="$(eval_script_return_value "$import_script")"
-		# If citation key isn't generated, call function again to get citation key; use --recent not to get asked about collection
-		[[ "$results" == "Error: citation key not generated" ]] && kill "$CACHE_PAPER_PID" && import_source --recent "$@" && exit 0
-	elif curl --head "$SOURCE" >/dev/null; then
-
-		HTML_PATH="$(mktemp -t "tmp_XXX")"
-		readonly HTML_PATH
-
-		trap 'rm -f $HTML_PATH' RETURN
-
-		# Extract web page source code
-		if [[ "$USE_BROWSER_HTML" == "true" ]]; then
-			cp "$QUTE_HTML" "$HTML_PATH"
-		else
-			get_page_content "$SOURCE" "$HTML_PATH"
-		fi
-
-		# shellcheck disable=2016
-		import_script='
-  (async function () {
-
-  var { library, collection, editable } = Zotero.Server.Connector.getSaveTarget();
-  var libraryID = library.libraryID;
-  let uri = "'"$SOURCE"'"
-
-var parser = new DOMParser();
-var data = await Zotero.File.getContentsAsync("'"$HTML_PATH"'");
-
-var doc = parser.parseFromString(`<html>${data}</html>`, "text/html");
-doc = Zotero.HTTP.wrapDocument(doc, uri);
-
-let translate = (this._translate = new Zotero.Translate.Web());
-translate.setDocument(doc);
-
-translators = await translate.getTranslators();
-if (translators.length == 0) {
-    result = "Error: Entry not added"
-} else {
-translate.setTranslator(translators[0].translatorID);
-
-let targetCollectionID = '"$COLLECTION_ID"';
-
-result = await new Promise((resolve) => {
-  let done = false;
-  let savedItemID = null;
-
-  // Stage 1: catch the moment the parent item is actually committed to the DB,
-  // regardless of how long the translator internally takes to fire itemDone.
-  let addObserverID = Zotero.Notifier.registerObserver(
-    {
-      notify: function (event, type, ids) {
-        if (done || event !== "add") return;
-        for (let id of ids) {
-          let it = Zotero.Items.get(id);
-          if (it && it.isRegularItem() && it.getCollections().includes(targetCollectionID)) {
-            savedItemID = id;
-            checkCitationKey();
-            break;
-          }
-        }
-      }
-    },
-    ["item"]
-  );
-
-  function checkCitationKey() {
-    if (done || !savedItemID) return;
-    let entry = Zotero.BetterBibTeX.KeyManager.get(savedItemID);
-    if (entry && entry.citationKey) {
-      finish(entry.citationKey);
-    }
-  }
-
-  // Stage 2: once we have the item, keep watching modify events until BBT stamps the key.
-  let modifyObserverID = Zotero.Notifier.registerObserver(
-    {
-      notify: function (event, type, ids) {
-        if (done || !savedItemID) return;
-        if (ids.includes(savedItemID)) checkCitationKey();
-      }
-    },
-    ["item"]
-  );
-
-  function finish(key) {
-    if (done) return;
-    done = true;
-    Zotero.Notifier.unregisterObserver(addObserverID);
-    Zotero.Notifier.unregisterObserver(modifyObserverID);
-    resolve(key);
-  }
-
-  translate.translate({
-    libraryID,
-    collections: [targetCollectionID],
-  }).catch(function (e) {
-    Zotero.debug("zotero_utility: translate() attachment/fulltext step failed: " + e);
+  translate.setHandler("itemDone", (_, item) => {
+    if (!savedID && item && Number.isInteger(item.id)) savedID = item.id;
   });
+  const observerID = Zotero.Notifier.registerObserver({
+    notify(event, type, ids) {
+      if (savedID || event !== "add") return;
+      savedID = ids.find((id) => {
+        const item = Zotero.Items.get(id);
+        return item && item.isRegularItem() && item.getCollections().includes(collectionID);
+      }) || null;
+    },
+  }, ["item"], "zotero_utility");
 
-  // Overall safety net: 2 minutes covers slow resolver cascades (multiple
-  // sci-hub mirrors timing out) without hanging forever.
-  setTimeout(() => {
-    if (!done) {
-      if (savedItemID) {
-        // Item was saved but BBT never stamped a key in time - still useful info.
-        finish("Error: citation key not generated (item " + savedItemID + " saved)");
-      } else {
-        finish("Error: Entry not added (timed out waiting for item save)");
-      }
-    }
-  }, 120000);
-});
-}
-'
-		results="$(eval_script_return_value "$import_script")"
-	else
-		notify-send "Couldn't import to zotero: $SOURCE"
-		exit 1
-	fi
-	if grep "Error:" <(echo "$results"); then
-		notify-send "$results"
-		kill "$CACHE_PAPER_PID"
-		exit 1
-	else
-		if [[ "$ADD_ORG_ENTRY" == "true" ]]; then
-			emacsclient --socket-name="$EMACS_ORG_SOCKET" --no-wait "org-protocol://capture?template=p&title=Read [cite:@${results}]"
-		fi
-		echo "$results" | clipboard_copy
-		dunstify "Entry Added"
-		wait "$CACHE_PAPER_PID"
-	fi
-}
-
-get_metadata() {
-
-	if [[ "$1" != "DOI" && "$1" != "title" ]]; then
-		dunstify "Error: first argument must be DOI or title."
-		exit 1
-	fi
-
-	METADATA="$1"
-	SOURCE="$2"
-
-	if [[ -f "$SOURCE" ]]; then
-		# Attach document
-
-		# If filename contains an em-dash replace it, because JS doesn't like em-dashes
-		if [[ "$(basename "$SOURCE")" =~ [—–] ]]; then
-			OLD_SOURCE="$SOURCE"
-			SOURCE="/tmp/$(basename "$OLD_SOURCE" | sed 's/[—–]/-/g')"
-			cp -- "$OLD_SOURCE" "$SOURCE"
-		fi
-
-		SOURCE=$(python3 -c 'import urllib.parse; print(urllib.parse.quote("'"$SOURCE"'"))')
-
-		SCRIPT='
-(async function () {
-    let path = decodeURIComponent("'$SOURCE'");
-
-    // If file exists, use Zotero metadata; 
-    // else, upload to Zotero, get metadata, and delete file
-    let m = path.match(/\/storage\/([A-Z0-9]{8})\//);
-    if (m) {
-      // Extract attachment key from .../storage/<KEY>/...
-      const attachmentKey = m[1];
-
-      // Find the attachment itemID by key
-      const itemID = await Zotero.DB.valueQueryAsync(
-        "SELECT itemID FROM items WHERE key=?",
-        [attachmentKey]
-      );
-      if (!itemID) throw new Error("No Zotero item for key: " + attachmentKey);
-
-      const attachment = await Zotero.Items.getAsync(itemID);
-      if (!attachment || !attachment.isAttachment()) {
-        throw new Error("Key is not an attachment item: " + attachmentKey);
-      }
-
-      const parent = attachment.parentID
-        ? await Zotero.Items.getAsync(attachment.parentID)
-        : null;
-
-      result = parent ? parent.getField("'"$METADATA"'") : null;
-    } else {
-      try {
-        // Create a linked file attachment (not stored in library)
-        let attachment = await Zotero.Attachments.linkFromFile({
-          file: path
-        });
-
-        // Use autoRecognizeItems to retrieve metadata
-        // This is what "Retrieve Metadata for PDF" does internally
-        await Zotero.RecognizeDocument.autoRecognizeItems([attachment]);
-
-        // Get the DOI from the parent item that was created
-        let metadata = null;
-        if (attachment.parentID) {
-          let parentItem = await Zotero.Items.getAsync(attachment.parentID);
-          if (parentItem) {
-            metadata = parentItem.getField("'"$METADATA"'");
-            // Clean up - delete both parent and attachment
-            await parentItem.eraseTx();
-          }
-        }
-        result = metadata
-
-        // Clean up the attachment if no parent was created
-        if (!attachment.parentID) {
-          await attachment.eraseTx();
-          result = "DOI not found"
-        }
-
-      } catch (error) {
-        result = "Error: " + error.message;
-      }
-    }
-  '
-	elif curl --head "$SOURCE" >/dev/null; then
-
-		HTML_PATH="$(mktemp -t "tmp_XXX.html")"
-		readonly HTML_PATH
-
-		# Use Hosted Zotero translation service
-		OUTPUT="$(curl -d "$SOURCE" -H 'Content-Type: text/plain' http://remote:1969/web | jq -r ".[] | .$METADATA" | head -n 1)"
-
-		# If it didn't work, use local Zotero API
-		[[ "$OUTPUT" != "null" ]] && echo "$OUTPUT" && exit 0
-
-		trap 'rm -f $HTML_PATH' RETURN
-		get_page_content "$SOURCE" "$HTML_PATH"
-
-		# shellcheck disable=2016
-		SCRIPT='
-  (async function () {
-    let url = "'"$SOURCE"'"
-
-    var parser = new DOMParser();
-    var data = await Zotero.File.getContentsAsync("'"$HTML_PATH"'");
-    var doc = parser.parseFromString(`<html>${data}</html>`, "text/html");
-    doc = Zotero.HTTP.wrapDocument(doc, url);
-
-    let translate = new Zotero.Translate.Web();
-    translate.setDocument(doc);
-
-    let translators = await translate.getTranslators();
-
-    if (translators.length == 0) {
-      result = "Error: No translators found";
-    } else {
-      translate.setTranslator(translators[0].translatorID);
-
-      // Set handler to capture items WITHOUT saving them
-      translate.setHandler("itemDone", function(obj, item) {
-        if (item.'"$METADATA"') {
-          result = item.'"$METADATA"';
-        } else {
-          result = "No '"$METADATA"' found";
-        }
-      });
-
-      // Translate without saving to library
-      await translate.translate({
-        libraryID: false  // Dont save to any library
-      });
-    }
-  '
-	fi
-	eval_script_return_value "$SCRIPT"
-}
-
-search_entries() {
-	script='
-  (async function () {
-
-  let libraries = await Zotero.Libraries.getAll()
-
-  let collections_str = ""
-  let items_str = ""
-  let storage_path = Zotero.getStorageDirectory().path
-
-  function get_collections(collections, name) {
-
-  for (let collection of collections) {
-    if (collection.hasChildCollections()) {
-      collections_str += collection.key + "\t" + name + " > " + collection.name
-      get_collections(collection.getChildCollections(), name + " > " + collection.name)
-    } else {
-    collections_str += collection.key + "\t" + name + " > " + collection.name
-  }
-
-  if (collection.hasChildItems()) {
-
-    collection_path = name + " > " + collection.name
-    collection.getChildItems().forEach(function (item) {
-    let item_json = item.toJSON();
-    let file_path = "null"
-    let url = "null"
-    let date = ""
-    let creators = ""
-    //file_path = Zotero.Attachments.getStorageDirectory(item).path
-    if (item._bestAttachmentState != null) {
-      if (item._bestAttachmentState.exists && item._bestAttachmentState.type === "pdf") {
-        file_path = storage_path + "/" + item._bestAttachmentState.key
-      }
-    } else if (item._attachments !=null) {
- if (item._attachments.rows.length > 0) {
-    for (let row of item._attachments.rows) {
-      let attachment = Zotero.Items.get(row.itemID);
-      if (attachment && attachment.attachmentContentType === "application/pdf") {
-        file_path = Zotero.Attachments.getStorageDirectoryByID(row.itemID).path;
-        break; // Found a PDF, stop looking
-      }
-    }
-    // If no PDF found, fall back to first attachment
-    if (file_path === "null" && item._attachments.rows.length > 0) {
-      file_path = Zotero.Attachments.getStorageDirectoryByID(item._attachments.rows[0].itemID).path;
-    }
+  try {
+    translate.translate({ libraryID, collections: [collectionID] }).catch((e) => {
+      failure = e;
+      Zotero.debug("zotero_utility: translate() failed: " + e);
+    });
+    await waitFor(() => savedID || failure, timeoutMs);
+    if (savedID) return savedID;
+    throw failure || new Error("Entry not added (timed out waiting for the item to be saved)");
+  } finally {
+    Zotero.Notifier.unregisterObserver(observerID);
   }
 }
-    if ("url" in item_json) {
-      url = item_json.url
-    }
+JS
+readonly JS_PRELUDE
 
-    if ("date" in item_json) {
-      date = item_json.date
-    }
+# zotero_eval [--timeout SECONDS] [--out FILE] BODY [NAME VALUE]...
+#
+# Run BODY (the body of an async function; its return value is the result)
+# inside Zotero. Each NAME VALUE pair becomes `const NAME = "VALUE";`.
+# Prints the result (or writes it to FILE), and fails if the result starts
+# with "Error:" — thrown exceptions are turned into such results.
+zotero_eval() {
+	local timeout=30 out=""
+	while :; do
+		case $1 in
+			--timeout)
+				timeout="$2"
+				shift 2
+				;;
+			--out)
+				out="$2"
+				shift 2
+				;;
+			*) break ;;
+		esac
+	done
+	local body="$1"
+	shift
 
-    if (item_json.creators.length > 0) {
-      item_json.creators.forEach(function(creator) {
-      creators += creator.firstName + " " + creator.lastName + ", ";
-      } );
-      creators = creators.substring(0, creators.length -2);
-    }
+	local consts=""
+	while (($# >= 2)); do
+		consts+="const $1 = $(to_json "$2");"$'\n'
+		shift 2
+	done
 
-    items_str += item._id + "\t" + item_json.key + "\t" + item_json.citationKey + "\t" + url + "\t" + file_path + "\t" + collection_path + "\t" + item_json.itemType + "\t" + date + "\t" + creators + "\n" + item_json.title + "\n"
-  });
+	local tmp="$WORKDIR/eval.$BASHPID.$RANDOM" tmp_json script
+	tmp_json="$(to_json "$tmp")"
+	script="(async function () {
+${JS_PRELUDE}
+${consts}
+let result;
+try {
+  result = await (async () => {
+${body}
+  })();
+} catch (e) {
+  result = 'Error: ' + ((e && e.message) || e);
 }
-}
-return items_str
-}
+const outPath = ${tmp_json};
+await IOUtils.writeUTF8(outPath + '.part', String(result ?? ''));
+await IOUtils.move(outPath + '.part', outPath);
+})();"
 
-let collections = await Zotero.Collections.getLoaded()
+	nc "$BRIDGE_HOST" "$BRIDGE_PORT" <<<"$script" >/dev/null
 
-for (let library of libraries) {
-  let collections = await Zotero.Collections.getByLibrary(library.id)
-  collections_str += get_collections(collections, library.name)
-}
-
-let result = collections_str
-'
-
-	result="$(eval_script_return_value "$script")"
-	FRE_NAME="zotero_items"
-
-	frecency_result="$(fre --store_name "zotero_items" --sorted)"
-
-	result="$(awk -F$'\t' '
-function print_entry(key) {
-    print f1[key] "\t" f2[key] "\t" f3[key] "\t" f4[key] "\t" f5[key] "\t\033[36m" coll[key] "\033[0m\t\033[1;38m" f7[key] "\033[0m\t\033[37m" f8[key] "\t" f9[key] "\033[0m";
-    print pdfi[key] refi[key] "\033[1;33m" title[key] "\033[0m";
-}
-NR==FNR { order[NR] = $1; in_order[$1] = 1; next }
-{
-    key = $1;
-
-    # accumulate unique collections for this item
-    if (!((key SUBSEP $6) in coll_seen)) {
-        coll_seen[key SUBSEP $6] = 1;
-        coll[key] = (key in coll) ? coll[key] ", " $6 : $6;
-    }
-
-    if (!(key in seen)) {
-        seen[key] = 1;
-        keys[++count] = key;
-
-        zotero_key = $5;
-        sub(/^.*\//, "", zotero_key);
-        refi[key] = (system("[ -f \"/home/yasser/.cache/papers_references/" zotero_key "/references_enriched.json\" ]") == 0) ? "\033[34m󰆼 \033[0m" : "  ";
-        pdfi[key] = ($5 != "null") ? "\033[31m \033[0m" : "  ";
-
-        f1[key]=$1; f2[key]=$2; f3[key]=$3; f4[key]=$4; f5[key]=$5; f7[key]=$7; f8[key]=$8; f9[key]=$9;
-
-        getline;
-        title[key] = $0;
-    } else {
-        getline;  # consume the duplicate title line, discard it
-    }
-}
-END {
-    for (k = 1; k in order; k++) {
-        i = order[k];
-        if (i in seen) print_entry(i);
-    }
-    for (i = 1; i <= count; i++) {
-        if (!(keys[i] in in_order)) print_entry(keys[i]);
-    }
-}
-' <(echo "$frecency_result") <(echo "$result"))"
-
-	awk 'NR==1 {print; next} NR%2==0 {printf "%s\0", $0; next} {print}' < <(echo "$result") >|/tmp/result_null
-
-	# Focus collection and item in Zotero JS
-	focus_zotero_item='(async function() {
-    function getZoteroPane() {
-		  let windows = Zotero.getMainWindows();
-		  for (let win of windows) {
-			  if (win.ZoteroPane) return win.ZoteroPane
-		  }
-	  }
-    async function focus_zotero_item(id) {
-      let item = Zotero.Items.get(id)
-      let zotero_pane = getZoteroPane();
-      // Focus collection
-      await zotero_pane.collectionsView.selectCollection(item._collections[0])
-      // Focus item
-      zotero_pane.selectItem(item._id)
-    }
-
-  focus_zotero_item('
-
-	TMP_FILE="$(mktemp -t "tmp_XXX")"
-	readonly TMP_FILE
-
-	trap 'rm $TMP_FILE' EXIT
-
-	IFS='' read -r -d '' cmd <<EOF
-  cat "/tmp/result_null" |  fzf --multi --read0 --ansi --with-nth {6..} \
-  --preview='$XDG_CONFIG_HOME/fzf/fzf_preview_media "\$(find {5}  -type f -name "*" ! -name ".*" 2>/dev/null)"'\
-  --bind 'alt-u:execute-silent(xdg-open {4})' \
-	--bind 'ctrl-alt-n:execute-silent(KEY="\$(echo "{3}" | tr "/:" "_")" && emacsclient --socket-name="$EMACS_ORG_SOCKET" -e "(org-open-file \"$NOTES_ORG_HOME/references/\${KEY//'\''}.org\")")+abort' \
-  --bind 'alt-y:execute-silent(echo {3} | clipboard_copy)+abort' \
-  --bind 'alt-z:execute-silent(i3-msg '\''${ZOTERO_CONDITION} focus'\'' && /bin/nc 127.0.0.1 8080 < <(echo "${focus_zotero_item}{1})})();"))+abort' \
-  --header 'Enter open document, A-u open link, A-y yank citation key, A-z focus in zotero, C-A-n open note in Emacs' \
-  >| '${TMP_FILE}'
-EOF
-
-	eval_interactive_cmd --floating --geometry 'fullscreen toggle' "$cmd"
-
-	[[ -s "$TMP_FILE" ]] || exit 1
-
-	FILES_PATH="$(<"$TMP_FILE" cut -d $'\t' -f 5 | sed -n 'p;n')"
-
-	while IFS= read -r FILE_PATH; do
-		# Open document if directory exists; otherwise, open link
-		if [[ -d "$FILE_PATH" ]]; then
-			xdg-open "$(find "$FILE_PATH" -type f -name "*" ! -name ".*")" &
-			disown
-			i3-msg "workspace --no-auto-back-and-forth 8"
-		else
-			xdg-open "$(<"$TMP_FILE" cut -d $'\t' -f 4 | head -n 1)"
-		fi
-		fre --store_name "$FRE_NAME" --add "$(<"$TMP_FILE" cut -d $'\t' -f -1 | head -n 1)"
-	done <<<"$FILES_PATH"
-}
-
-focus_zotero_entry_from_path() {
-	path="$1"
-	file_name="${path##*/}"
-
-	i3-msg "$ZOTERO_CONDITION move workspace current, focus"
-	SCRIPT='
-(async function() {
-    function getZoteroPane() {
-		  let windows = Zotero.getMainWindows();
-		  for (let win of windows) {
-			  if (win.ZoteroPane) return win.ZoteroPane
-		  }
-	  }
-
-    async function focus_zotero_item() {
-      rows = await Zotero.DB.queryAsync("SELECT itemID, path FROM itemAttachments WHERE path LIKE ? ", [`storage:'"${file_name}"'`])
-      id = rows[0].itemID;
-      let attachmentItem = await Zotero.Items.get(id)
-      entryItem = attachmentItem.parentItem
-      let zotero_pane = getZoteroPane();
-      // Focus collection
-      await zotero_pane.collectionsView.selectCollection(entryItem._collections[0])
-      // Focus item
-      zotero_pane.selectItem(entryItem._id)
-    }
-
-  await focus_zotero_item();
-})();
-'
-	nc 127.0.0.1 8080 < <(echo "$SCRIPT")
-}
-
-eval_script_return_value() {
-	tmp="/tmp/search_zotero_${RANDOM}"
-
-	SCRIPT='
-  '"$1"'
-  await Zotero.File.putContentsAsync("'"$tmp"'", result);
-})();
-'
-
-	nc 127.0.0.1 8080 < <(echo "$SCRIPT")
-
-	local waited=0
-	until [[ -f "$tmp" ]]; do
-		sleep 0.1
-		waited=$((waited + 1))
-		if ((waited > 300)); then # 30s timeout
-			notify-send "zotero_utility: timed out waiting for script result"
+	local deadline=$((SECONDS + timeout))
+	until [[ -f $tmp ]]; do
+		if ((SECONDS >= deadline)); then
+			echo "Error: Zotero didn't answer within ${timeout}s"
 			return 1
 		fi
+		sleep 0.1
 	done
-	cat "$tmp"
-	rm "$tmp"
+
+	if [[ -n $out ]]; then
+		mv -- "$tmp" "$out"
+		if [[ "$(head -c 6 -- "$out")" == "Error:" ]]; then
+			cat -- "$out"
+			return 1
+		fi
+	else
+		local result
+		result="$(<"$tmp")"
+		rm -f -- "$tmp"
+		printf '%s\n' "$result"
+		[[ $result != Error:* ]]
+	fi
 }
 
-main() {
-	source "$HOME/.bashrc.d/functions.bash"
-
-	# Open Zotero
+ensure_zotero() {
 	if ! is_window_exists "^Zotero$"; then
 		nohup zotero >/dev/null 2>&1 &
 		disown
 		wait_window "^Zotero$"
 		ZOTERO_CONDITION="$(window_get_condition "^Zotero$")"
-		until nc -zv 127.0.0.1 8080 >/dev/null 2>&1; do
+		local deadline=$((SECONDS + 30))
+		until nc -z "$BRIDGE_HOST" "$BRIDGE_PORT" >/dev/null 2>&1; do
+			if ((SECONDS >= deadline)); then
+				notify_user "zotero_utility: Zotero bridge not reachable on port $BRIDGE_PORT"
+				exit 1
+			fi
 			sleep 0.1
 		done
 		sleep 2
-		i3-msg "$ZOTERO_CONDITION move scratchpad"
+		i3-msg "$ZOTERO_CONDITION move scratchpad" >/dev/null
 	else
 		ZOTERO_CONDITION="$(window_get_condition "^Zotero$")"
 	fi
+}
 
-	case $1 in
-		import)
-			shift
-			import_source "$@"
-			;;
-		get_metadata)
-			shift
-			get_metadata "$@"
-			;;
-		search)
-			search_entries
-			;;
-		focus_entry)
-			shift
-			focus_zotero_entry_from_path "$@"
-			;;
+# ---------------------------------------------------------------------------
+# Collections
+# ---------------------------------------------------------------------------
+
+collection_id_by_name() {
+	zotero_eval '
+const match = Zotero.Collections.getLoaded().find((c) => c.name === NAME);
+return match ? match.id : "";
+' NAME "$1"
+}
+
+# Pick a collection with fzf (most frecent first); prints its ID.
+pick_collection_id() {
+	local list="$WORKDIR/collections" sel="$WORKDIR/collection_selection"
+	local all frecent line
+
+	all="$(zotero_eval '
+const lines = [];
+function walk(collections, prefix) {
+  for (const collection of collections) {
+    const path = prefix + " >> " + collection.name;
+    lines.push(collection.key + "\t" + path);
+    walk(collection.getChildCollections(), path);
+  }
+}
+for (const library of Zotero.Libraries.getAll()) {
+  walk(Zotero.Collections.getByLibrary(library.libraryID), library.name);
+}
+return lines.join("\n");
+')" || {
+		notify_user "$all"
+		return 1
+	}
+
+	frecent="$(fre --store_name "$FRE_COLLECTIONS" --sorted)"
+	{
+		grep -Fx -f <(printf '%s\n' "$all") <<<"$frecent"
+		grep -Fvx -f <(printf '%s\n' "$frecent") <<<"$all"
+	} | sed $'s/>>/\e[36m>>\e[0m/g' >|"$list"
+
+	eval_interactive_cmd --floating \
+		"fzf --ansi --delimiter '\t' --with-nth '{2..}' --preview-window hidden < '$list' >| '$sel'"
+
+	[[ -s $sel ]] || return 1
+	line="$(sed $'s/\e\\[[0-9;]*m//g' "$sel")" # strip colors before storing
+	fre --store_name "$FRE_COLLECTIONS" --add "$line"
+
+	zotero_eval '
+for (const library of Zotero.Libraries.getAll()) {
+  const collection = Zotero.Collections.getByLibraryAndKey(library.libraryID, KEY);
+  if (collection) return collection.id;
+}
+throw new Error("Collection " + KEY + " not found");
+' KEY "${line%%$'\t'*}"
+}
+
+# ---------------------------------------------------------------------------
+# Import
+# ---------------------------------------------------------------------------
+
+start_reference_watcher() {
+	mkdir -p -- "$REFS_DIR"
+	(
+		dir="$(inotifywait -q --timeout 60 -e create,moved_to --format '%w%f' "$REFS_DIR/")" &&
+			inotifywait -q --timeout $((60 * 20)) --include 'references_enriched\.json' "$dir" >/dev/null &&
+			notify_user "Enriched paper references" ||
+			notify_user "Couldn't fetch paper document or enrich it"
+	) &
+	WATCHER_PID=$!
+}
+
+stop_reference_watcher() {
+	[[ -n $WATCHER_PID ]] || return 0
+	local children
+	children="$(pgrep -P "$WATCHER_PID")"
+	kill "$WATCHER_PID" 2>/dev/null # parent first, so it can't report a failure
+	[[ -n $children ]] && kill $children 2>/dev/null
+	WATCHER_PID=""
+}
+
+# Wait for Better BibTeX to assign a citation key to ITEM_ID; prints it.
+citation_key_for() {
+	zotero_eval --timeout 40 '
+const itemID = Number(ITEM_ID);
+const key = await waitFor(() => citationKey(itemID), 30000);
+if (!key) throw new Error("citation key not generated (item " + itemID + " saved)");
+return key;
+' ITEM_ID "$1"
+}
+
+# Prints a JSON array of identifiers Zotero.Translate.Search can resolve.
+# arXiv (and anything else) is dropped on purpose so it goes through the web translator.
+extract_identifiers() {
+	zotero_eval '
+const ids = Zotero.Utilities.Internal.extractIdentifiers(TEXT);
+return JSON.stringify(ids.filter((id) => id.DOI || id.ISBN || id.PMID));
+' TEXT "$1"
+}
+
+# If an item with one of IDENTIFIERS exists, file it into the collection and print its ID.
+find_existing_item() {
+	zotero_eval '
+const collectionID = Number(COLLECTION_ID);
+const libraryID = Zotero.Collections.get(collectionID).libraryID;
+const lookups = [
+  ["DOI", "DOI", "is", (v) => v],
+  ["ISBN", "ISBN", "is", (v) => v],
+  ["PMID", "extra", "contains", (v) => "PMID: " + v],
+];
+for (const identifier of JSON.parse(IDENTIFIERS)) {
+  for (const [kind, field, operator, format] of lookups) {
+    if (!identifier[kind]) continue;
+    const search = new Zotero.Search();
+    search.libraryID = libraryID;
+    search.addCondition(field, operator, format(identifier[kind]));
+    for (const itemID of await search.search()) {
+      const item = await Zotero.Items.getAsync(itemID);
+      if (item.deleted || !item.isRegularItem()) continue;
+      if (!item.inCollection(collectionID)) {
+        item.addToCollection(collectionID);
+        await item.saveTx();
+      }
+      return item.id;
+    }
+  }
+}
+return "";
+' IDENTIFIERS "$1" COLLECTION_ID "$2"
+}
+
+import_file() {
+	zotero_eval --timeout 60 '
+const pane = getZoteroPane();
+await pane.collectionsView.selectCollection(Number(COLLECTION_ID));
+const [attachment] = await pane.addAttachmentFromDialog(false, 0, [FILE_PATH]);
+if (!attachment) throw new Error("Could not attach " + FILE_PATH);
+const parentID = await waitFor(() => attachment.parentID, 30000);
+if (!parentID) throw new Error("Could not retrieve metadata for " + FILE_PATH);
+return parentID;
+' FILE_PATH "$(realpath -- "$1")" COLLECTION_ID "$2"
+}
+
+import_identifiers() {
+	zotero_eval --timeout 60 '
+const translate = new Zotero.Translate.Search();
+translate.setSearch(JSON.parse(IDENTIFIERS));
+const [translator] = await translate.getTranslators();
+if (!translator) throw new Error("No search translator for " + IDENTIFIERS);
+translate.setTranslator(translator.translatorID);
+return translateInto(translate, Number(COLLECTION_ID), 30000);
+' IDENTIFIERS "$1" COLLECTION_ID "$2"
+}
+
+import_web_page() {
+	zotero_eval --timeout 150 '
+const translate = new Zotero.Translate.Web();
+translate.setDocument(await loadDocument(HTML_PATH, PAGE_URL));
+const [translator] = await translate.getTranslators();
+if (!translator) throw new Error("No translator for " + PAGE_URL);
+translate.setTranslator(translator.translatorID);
+return translateInto(translate, Number(COLLECTION_ID), 120000);
+' PAGE_URL "$1" HTML_PATH "$2" COLLECTION_ID "$3"
+}
+
+import_source() {
+	local collection_name="" recent=false add_org_entry=false browser_html=false
+	while (($#)); do
+		case $1 in
+			--collection_name)
+				collection_name="$2"
+				shift 2
+				;;
+			--html-from-browser)
+				browser_html=true
+				shift
+				;;
+			--recent)
+				recent=true
+				shift
+				;;
+			--add_org_entry)
+				add_org_entry=true
+				shift
+				;;
+			*) break ;;
+		esac
+	done
+	local source="$1"
+	[[ -n $source ]] || {
+		notify_user "zotero_utility import: no source given"
+		return 1
+	}
+
+	# --- Target collection ---
+	local collection_id
+	if $recent; then
+		# Also reads the old `declare -r COLLECTION_ID="…"` format
+		collection_id="$(grep -oE '[0-9]+' "$RECENT_COLLECTION_FILE" 2>/dev/null | tail -n 1)"
+	elif [[ -n $collection_name ]]; then
+		collection_id="$(collection_id_by_name "$collection_name")"
+		[[ -n $collection_id ]] || {
+			notify_user "No Zotero collection named '$collection_name'"
+			return 1
+		}
+	else
+		collection_id="$(pick_collection_id)" || return 0
+	fi
+	[[ -n $collection_id ]] || return 0
+	[[ $collection_name != "$READING_COLLECTION" ]] && printf '%s\n' "$collection_id" >|"$RECENT_COLLECTION_FILE"
+
+	# --- Already in the library? ---
+	local identifiers item_id key
+	identifiers="$(extract_identifiers "$source")" || identifiers="[]"
+
+	item_id="$(find_existing_item "$identifiers" "$collection_id")" || {
+		notify_user "$item_id"
+		return 1
+	}
+	if [[ -n $item_id ]]; then
+		key="$(citation_key_for "$item_id")" || {
+			notify_user "$key"
+			return 1
+		}
+		printf '%s' "$key" | clipboard_copy
+		notify_user "Entry already exists"
+		return 0
+	fi
+
+	# --- Import ---
+	start_reference_watcher
+	if [[ -f $source ]]; then
+		item_id="$(import_file "$source" "$collection_id")"
+	elif [[ $identifiers != "[]" ]]; then
+		item_id="$(import_identifiers "$identifiers" "$collection_id")"
+	elif is_url "$source"; then
+		local html="$WORKDIR/page.html"
+		if $browser_html; then
+			cp -- "$QUTE_HTML" "$html"
+		else
+			get_page_content "$source" "$html"
+		fi
+		item_id="$(import_web_page "$source" "$html" "$collection_id")"
+	else
+		item_id="Error: Couldn't import to Zotero: $source"
+	fi
+
+	[[ $item_id =~ ^[0-9]+$ ]] && key="$(citation_key_for "$item_id")"
+	if [[ -z $key || $key == Error:* ]]; then
+		notify_user "${key:-$item_id}"
+		stop_reference_watcher
+		return 1
+	fi
+
+	if $add_org_entry; then
+		emacsclient --socket-name="$EMACS_ORG_SOCKET" --no-wait \
+			"org-protocol://capture?template=p&title=Read [cite:@${key}]"
+	fi
+	printf '%s' "$key" | clipboard_copy
+	notify_user "Entry added"
+
+	wait "$WATCHER_PID"
+	WATCHER_PID=""
+}
+
+# ---------------------------------------------------------------------------
+# Metadata
+# ---------------------------------------------------------------------------
+
+get_metadata() {
+	local field="$1" source="$2"
+	if [[ $field != DOI && $field != title ]]; then
+		notify_user "Error: first argument must be DOI or title."
+		return 1
+	fi
+
+	if [[ -f $source ]]; then
+		zotero_eval --timeout 60 '
+// File already in Zotero storage: read its parent item
+const stored = await attachmentByStorageKey(FILE_PATH);
+if (stored) {
+  if (!stored.parentItem) throw new Error("Attachment has no parent item");
+  return stored.parentItem.getField(FIELD);
+}
+
+// Otherwise link it temporarily, run "Retrieve Metadata for PDF", then clean up
+const attachment = await Zotero.Attachments.linkFromFile({ file: FILE_PATH });
+try {
+  await Zotero.RecognizeDocument.autoRecognizeItems([attachment]);
+  if (!attachment.parentItem) throw new Error(FIELD + " not found");
+  return attachment.parentItem.getField(FIELD);
+} finally {
+  // Erasing the parent also erases the attachment
+  await (attachment.parentItem || attachment).eraseTx();
+}
+' FIELD "$field" FILE_PATH "$(realpath -- "$source")"
+
+	elif is_url "$source"; then
+		# Try the hosted translation server first
+		local value
+		value="$(curl -s --max-time 30 -d "$source" -H 'Content-Type: text/plain' "$TRANSLATION_SERVER/web" |
+			jq -r --arg f "$field" 'first(.[]? | objects | .[$f] // empty)' 2>/dev/null)"
+		if [[ -n $value ]]; then
+			printf '%s\n' "$value"
+			return 0
+		fi
+
+		local html="$WORKDIR/page.html"
+		get_page_content "$source" "$html"
+		zotero_eval --timeout 60 '
+const translate = new Zotero.Translate.Web();
+translate.setDocument(await loadDocument(HTML_PATH, PAGE_URL));
+const [translator] = await translate.getTranslators();
+if (!translator) throw new Error("No translators found");
+translate.setTranslator(translator.translatorID);
+
+let value = null;
+translate.setHandler("itemDone", (_, item) => { value = value || item[FIELD]; });
+await translate.translate({ libraryID: false }); // do not save anything
+if (!value) throw new Error("No " + FIELD + " found");
+return value;
+' FIELD "$field" PAGE_URL "$source" HTML_PATH "$html"
+
+	else
+		echo "Error: $source is neither a file nor a URL"
+		return 1
+	fi
+}
+
+# ---------------------------------------------------------------------------
+# Search
+# ---------------------------------------------------------------------------
+
+# Writes one NUL-terminated record per entry:
+#   id \t key \t citekey \t url \t storage dir \t collections \t type \t date \t creators
+#   icons title
+list_items() {
+	local frecent
+	frecent="$(fre --store_name "$FRE_ITEMS" --sorted | jq -Rsc 'split("\n") | map(select(length > 0))')"
+
+	zotero_eval --timeout 90 --out "$1" '
+const C = {
+  reset: "\x1b[0m", coll: "\x1b[36m", type: "\x1b[1;38m", meta: "\x1b[37m",
+  title: "\x1b[1;33m", file: "\x1b[31m", refs: "\x1b[34m",
+};
+const clean = (s) => String(s ?? "").replace(/[\t\r\n\0]+/g, " ").trim();
+const storage = Zotero.getStorageDirectory().path;
+const libraries = Zotero.Libraries.getAll().filter((lib) => lib.libraryType !== "feed");
+
+// Best stored file of every item, in one query: PDF > EPUB > anything else
+const rank = (type) => (type === "application/pdf" ? 0 : type === "application/epub+zip" ? 1 : 2);
+const bestFile = new Map();
+const rows = await Zotero.DB.queryAsync(
+  "SELECT IA.itemID, IA.parentItemID, IA.contentType, I.key FROM itemAttachments IA "
+  + "JOIN items I USING (itemID) WHERE IA.linkMode IN (?, ?) "
+  + "AND IA.itemID NOT IN (SELECT itemID FROM deletedItems)",
+  [Zotero.Attachments.LINK_MODE_IMPORTED_FILE, Zotero.Attachments.LINK_MODE_IMPORTED_URL]
+);
+for (const row of rows) {
+  const owner = row.parentItemID ?? row.itemID;
+  const current = bestFile.get(owner);
+  if (!current || rank(row.contentType) < current.rank) {
+    bestFile.set(owner, { key: row.key, rank: rank(row.contentType) });
+  }
+}
+
+// Full path of every collection
+const collectionPath = new Map();
+function walk(collections, prefix) {
+  for (const collection of collections) {
+    const path = prefix + " > " + collection.name;
+    collectionPath.set(collection.id, path);
+    walk(collection.getChildCollections(), path);
+  }
+}
+for (const lib of libraries) walk(Zotero.Collections.getByLibrary(lib.libraryID), lib.name);
+
+const entries = [];
+for (const lib of libraries) {
+  const items = (await Zotero.Items.getAll(lib.libraryID, true)).filter(
+    (item) => item.isRegularItem() || (item.isAttachment() && bestFile.has(item.id))
+  );
+  await Zotero.Items.loadDataTypes(items);
+  for (const item of items) {
+    const file = bestFile.get(item.id);
+    entries.push({
+      item,
+      lib,
+      dir: file ? storage + "/" + file.key : null,
+      refs: file ? REFS_DIR + "/" + file.key + "/references_enriched.json" : null,
+    });
+  }
+}
+await Promise.all(entries.map(async (e) => {
+  e.hasFile = Boolean(e.dir) && (await IOUtils.exists(e.dir));
+  e.hasRefs = Boolean(e.refs) && (await IOUtils.exists(e.refs));
+}));
+
+// Most frecent first, then most recently modified
+const frecency = new Map(JSON.parse(FRECENT).map((id, i) => [String(id), i]));
+const position = (e) => frecency.get(String(e.item.id)) ?? Infinity;
+entries.sort((a, b) =>
+  position(a) - position(b) || b.item.dateModified.localeCompare(a.item.dateModified)
+);
+
+return entries.map(({ item, lib, dir, hasFile, hasRefs }) => {
+  const collections = item.getCollections().map((id) => collectionPath.get(id)).filter(Boolean);
+  const creators = item.getCreators().map((c) => [c.firstName, c.lastName].filter(Boolean).join(" "));
+  const fields = [
+    item.id,
+    item.key,
+    citationKey(item.id) || "-",
+    clean(item.getField("url")) || "null",
+    hasFile ? dir : "null",
+    C.coll + clean(collections.join(", ") || lib.name) + C.reset,
+    C.type + item.itemType + C.reset,
+    C.meta + clean(item.getField("date")) + "\t" + clean(creators.join(", ")) + C.reset,
+  ];
+  const icons = (hasFile ? C.file + PDF_ICON + " " + C.reset : "  ")
+    + (hasRefs ? C.refs + REFS_ICON + " " + C.reset : "  ");
+  return fields.join("\t") + "\n" + icons + C.title + clean(item.getField("title")) + C.reset + "\0";
+}).join("");
+' FRECENT "$frecent" REFS_DIR "$REFS_DIR" PDF_ICON "$PDF_ICON" REFS_ICON "$REFS_ICON"
+}
+
+search_entries() {
+	local list="$WORKDIR/items" sel="$WORKDIR/item_selection" error
+	error="$(list_items "$list")" || {
+		notify_user "$error"
+		return 1
+	}
+
+	local self
+	self="$(printf %q "$SELF")"
+	local cmd
+	cmd=$(
+		cat <<EOF
+fzf --multi --read0 --print0 --ansi --delimiter '\t' --with-nth '{6..}' \\
+	--preview '$CONFIG_DIR/fzf/fzf_preview_media "\$(find {5} -type f ! -name ".*" 2>/dev/null)"' \\
+	--bind 'alt-u:execute-silent(xdg-open {4})' \\
+	--bind 'alt-y:execute-silent(printf %s {3} | clipboard_copy)+abort' \\
+	--bind 'alt-z:execute-silent($self focus_item {1})+abort' \\
+	--bind 'ctrl-alt-n:execute-silent($self open_note {3})+abort' \\
+	--header 'Enter open document, A-u open link, A-y yank citation key, A-z focus in zotero, C-A-n open note in Emacs' \\
+	< '$list' >| '$sel'
+EOF
+	)
+	eval_interactive_cmd --floating --geometry 'fullscreen toggle' "$cmd"
+	[[ -s $sel ]] || return 1
+
+	local record id url dir file
+	while IFS= read -r -d '' record; do
+		IFS=$'\t' read -r id _ _ url dir _ <<<"${record%%$'\n'*}"
+		fre --store_name "$FRE_ITEMS" --add "$id"
+
+		if [[ -d $dir ]]; then
+			file="$(find "$dir" -maxdepth 1 -type f -iname '*.pdf' -print -quit)"
+			[[ -n $file ]] || file="$(find "$dir" -type f ! -name '.*' -print -quit)"
+			xdg-open "$file" >/dev/null 2>&1 &
+			disown
+			i3-msg "workspace --no-auto-back-and-forth 8" >/dev/null
+		elif [[ $url != null ]]; then
+			xdg-open "$url" >/dev/null 2>&1 &
+			disown
+		fi
+	done <"$sel"
+}
+
+# ---------------------------------------------------------------------------
+# Focus / notes
+# ---------------------------------------------------------------------------
+
+focus_item() {
+	i3-msg "$ZOTERO_CONDITION focus" >/dev/null
+	zotero_eval 'await focusItem(Number(ITEM_ID)); return "ok";' ITEM_ID "$1" >/dev/null
+}
+
+focus_entry_from_path() {
+	i3-msg "$ZOTERO_CONDITION move workspace current, focus" >/dev/null
+	local result
+	result="$(zotero_eval '
+let attachment = await attachmentByStorageKey(FILE_PATH);
+if (!attachment) {
+  const name = FILE_PATH.split("/").pop();
+  const id = await Zotero.DB.valueQueryAsync(
+    "SELECT itemID FROM itemAttachments WHERE path = ?", ["storage:" + name]
+  );
+  attachment = id && (await Zotero.Items.getAsync(id));
+}
+if (!attachment) throw new Error("No Zotero attachment for " + FILE_PATH);
+await focusItem(attachment.parentID || attachment.id);
+return "ok";
+' FILE_PATH "$1")" || notify_user "$result"
+}
+
+open_note() {
+	local key="${1//[\/:]/_}"
+	emacsclient --socket-name="$EMACS_ORG_SOCKET" \
+		-e "(org-open-file \"$NOTES_ORG_HOME/references/$key.org\")"
+}
+
+# ---------------------------------------------------------------------------
+
+main() {
+	# shellcheck source=/dev/null
+	source "$HOME/.bashrc.d/functions.bash"
+
+	WORKDIR="$(mktemp -d -t zotero_utility.XXXXXX)"
+	trap cleanup EXIT
+
+	local command="${1:-}"
+	(($#)) && shift
+
+	if [[ $command == open_note ]]; then
+		open_note "$@"
+		return
+	fi
+
+	ensure_zotero
+	case $command in
+		import) import_source "$@" ;;
+		get_metadata) get_metadata "$@" ;;
+		search) search_entries ;;
+		focus_entry) focus_entry_from_path "$@" ;;
+		focus_item) focus_item "$@" ;;
 		*)
-			dunstify "$1 utlity isn't supported" && exit 1
+			notify_user "zotero_utility: unsupported command '$command'"
+			return 1
 			;;
 	esac
 }
