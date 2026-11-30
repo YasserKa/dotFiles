@@ -2857,21 +2857,20 @@ Delete leftover previews from half-edited links inside the span."
 
   ;; Clock in clock out hooks with the bar
   (defun my/add-clock-tmp-file ()
-    (let ((today-mins (save-restriction
-                        (org-narrow-to-subtree)
-                        (let* ((today (format-time-string "%Y-%m-%d"))
-                               (tstart (concat today " 00:00"))
-                               (tend   (concat today " 23:59")))
-                          (org-clock-sum tstart tend)))))
-      (shell-command (concat "/bin/echo -e "
-                             "\"" (org-get-heading t t t t) " \n"
-                             (org-entry-get nil "Effort") " \n"
-                             (substring-no-properties (org-clock-get-clock-string)) " \n"
-                             (format "%s" today-mins) " \n"
-                             (what-line) " \n"
-                             (buffer-file-name) "\""
-                             " > /tmp/org_current_task"))
-      ))
+    (let* ((today-mins (save-restriction
+                         (org-narrow-to-subtree)
+                         (let* ((today  (format-time-string "%Y-%m-%d"))
+                                (tstart (concat today " 00:00"))
+                                (tend   (concat today " 23:59")))
+                           (org-clock-sum tstart tend))))
+           (lines (list (org-get-heading t t t t)
+                        (or (org-entry-get nil "Effort") "")
+                        (substring-no-properties (org-clock-get-clock-string))
+                        (format "%s" today-mins)
+                        (what-line)
+                        (or (buffer-file-name) ""))))
+      (with-temp-file "/tmp/org_current_task"
+        (insert (mapconcat (lambda (s) (concat s " ")) lines "\n") "\n"))))
 
   (defun my/org-clock-out-done ()
     "Clock out and switch state of task to done"
