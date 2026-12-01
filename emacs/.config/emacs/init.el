@@ -3924,9 +3924,8 @@ With CHECKBOX non-nil, add an empty checkbox. Outside a list, insert a heading."
   :after org
   :hook (org-mode . org-superstar-mode)
   :custom
-  (org-superstar-item-bullet-alist '((?- . ?•) (?+ . ?◦)))
-  (org-list-demote-modify-bullet '(("-" . "+") ("+" . "-"))) ;; Alternate between both
-  (org-plain-list-ordered-item-terminator ?.) ;; Use 1. not 1)
+  (org-superstar-prettify-item-bullets nil)   ; we handle items ourselves
+  (org-plain-list-ordered-item-terminator ?.)
   (org-superstar-headline-bullets-list '("●" "○" "●" "○" "●" "○" "●"))
   :config
   (set-fontset-font t ?◦ "DejaVu Sans Mono")
@@ -3944,7 +3943,50 @@ Return non-nil if handled, so org-shift commands stop there."
   (add-hook 'org-shiftright-hook #'my/org-toggle-list-type-at-bullet)
   (add-hook 'org-shiftleft-hook  #'my/org-toggle-list-type-at-bullet)
   )
+(defvar my/org-item-glyphs [?• ?◦]
+  "Glyphs for plain-list bullets, cycled by nesting depth.")
 
+(defvar my/org--item-depth 0)
+
+(defun my/org-item-depth ()
+  "Nesting depth (0 = top level) of the list item on the current line."
+  (let* ((struct  (org-list-struct))
+         (parents (org-list-parents-alist struct))
+         (item    (line-beginning-position))
+         (depth   0))
+    (while (setq item (org-list-get-parent item struct parents))
+      (setq depth (1+ depth)))
+    depth))
+
+(defun my/org-item-bullet-matcher (limit)
+  "Font-lock matcher for real `-'/`+' list bullets; records their depth."
+  (catch 'found
+    (while (re-search-forward "^[ \t]*\\([-+]\\)[ \t]" limit t)
+      (let ((md (match-data)))
+        (save-excursion
+          (beginning-of-line)
+          (when (org-at-item-p)
+            (setq my/org--item-depth (my/org-item-depth))
+            (set-match-data md)
+            (throw 'found t)))))
+    nil))
+
+(defun my/org-depth-bullets-setup ()
+  (setq-local font-lock-extra-managed-props
+              (cons 'composition font-lock-extra-managed-props))
+  (font-lock-add-keywords
+   nil
+   '((my/org-item-bullet-matcher
+      (1 (progn
+           (compose-region (match-beginning 1) (match-end 1)
+                           (aref my/org-item-glyphs
+                                 (mod my/org--item-depth
+                                      (length my/org-item-glyphs))))
+           nil))))
+   'append)
+  (font-lock-flush))
+
+(add-hook 'org-mode-hook #'my/org-depth-bullets-setup)
 
 ;; Exists only for org-roam-ui
 (use-package org-roam
