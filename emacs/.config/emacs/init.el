@@ -251,7 +251,8 @@ transclusion is refreshed on save or when the buffer is closed."
         (setq my/org-transclusion--return ret)
         (add-hook 'after-save-hook #'my/org-transclusion--refresh nil t)
         (add-hook 'kill-buffer-hook #'my/org-transclusion--refresh nil t)
-        (local-set-key (kbd "C-c C-c") #'my/org-transclusion-edit-finish))
+        (local-set-key (kbd "C-c C-c") #'my/org-transclusion-edit-finish)
+        )
       (pop-to-buffer edit-buf)))
 
   (defun my/org-transclusion-edit-finish ()
@@ -2356,8 +2357,21 @@ Plain (unbracketed) links are left as raw text."
 
     (add-hook 'org-mode-hook #'my/org-link-install-file-preview 90)
 
-    ;; C-c C-c refresh image width
-    (add-hook 'org-ctrl-c-ctrl-c-hook #'org-redisplay-inline-images)
+    (defun my/org-refresh-image-previews ()
+      "Re-preview only image links; leave beautified links untouched."
+      (when org-link-preview-overlays
+        (dolist (ov (copy-sequence org-link-preview-overlays))
+          (when (and (overlay-buffer ov)
+                     (eq (car-safe (overlay-get ov 'display)) 'image))
+            (let ((b (overlay-start ov))
+                  (e (overlay-end ov)))
+              (image-flush (overlay-get ov 'display)) ; reload from disk
+              (delete-overlay ov)
+              (org-link-preview-region t nil b e)))))
+      nil) ; nil so C-c C-c still does its normal job
+
+    (add-hook 'org-ctrl-c-ctrl-c-hook #'my/org-refresh-image-previews)
+
     (setq org-startup-with-link-previews nil)
     (setq org-link-descriptive nil)
     ;; Agenda buffers: show descriptive links
@@ -2439,8 +2453,8 @@ Plain (unbracketed) links are left as raw text."
                   (overlay-put ov 'insert-in-front-hooks (list #'my/org-link-preview-guard))
                   (overlay-put ov 'modification-hooks (list #'my/org-link-preview-guard))
                   (if (funcall preview ov (org-element-property :path link) link)
-                      (my/org-link-truncate-display ov)
-                    (delete-overlay ov)))))))))
+                      ;; (my/org-link-truncate-display ov)
+                      (delete-overlay ov)))))))))
 
     (defun my/org-link--preview-span (mb me)
       "Ensure the link at MB..ME has exactly one preview covering it.
@@ -2485,6 +2499,21 @@ Delete leftover previews from half-edited links inside the span."
                           (overlay-put ov 'insert-in-front-hooks
                                        (list #'my/org-link-preview-guard)))))))))
           (error (message "[preview-jit] error: %S" err)))))
+
+    ;; Keep the truncation working post processesing (e.g., toggling image)
+    (defun my/org-link-preview-postprocess (&rest _)
+      "Truncate and guard link previews after Org creates them."
+      (dolist (buf (buffer-list))
+        (with-current-buffer buf
+          (when (and (derived-mode-p 'org-mode) org-link-preview-overlays)
+            (dolist (ov org-link-preview-overlays)
+              (when (overlay-buffer ov)
+                (my/org-link-truncate-display ov)
+                (unless (overlay-get ov 'insert-in-front-hooks)
+                  (overlay-put ov 'insert-in-front-hooks
+                               (list #'my/org-link-preview-guard)))))))))
+
+    (advice-add 'org-link-preview--process-queue :after #'my/org-link-preview-postprocess)
 
     (add-hook 'org-mode-hook
               (lambda ()
