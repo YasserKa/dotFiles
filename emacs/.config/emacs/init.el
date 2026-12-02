@@ -4421,6 +4421,17 @@ with the file name kept at the start of each candidate."
                   day)))
      :lookup #'consult--lookup-candidate)))
 
+(defun my/org-toggle-checkbox-item ()
+  "Add or remove a checkbox on the item at point (like C-u C-c C-c).
+With an active region, apply to every item in the region."
+  (interactive)
+  (org-toggle-checkbox '(4)))
+
+(defun my/org-toggle-checkbox-list ()
+  "Add or remove radio checkboxes on the whole list (like C-u C-c C-x C-r)."
+  (interactive)
+  (org-toggle-radio-button '(4)))
+
 (use-package hydra)
 (defun org-capture-full-screen ()
   (interactive)
@@ -4527,6 +4538,8 @@ with the file name kept at the start of each candidate."
 (defhydra org-hydra (:hint nil :exit t :idle 1 )
   (" *" org-ctrl-c-star "make header" :column " org")
   (" -" org-ctrl-c-minus "make item")
+  (" [" my/org-toggle-checkbox-item "checkbox: item")
+  (" (" my/org-toggle-checkbox-list "checkbox: whole list")
   (" B" citar-open       "BibTex")
   (" c" org-clock-hydra/body "clock")
   (" C" calfw-org-open-calendar "calendar block view")
@@ -4543,7 +4556,7 @@ with the file name kept at the start of each candidate."
   (" A" (lambda() (interactive) (org-agenda nil "a")) "default agenda")
   (" p" org-set-property "set property")
   (" g" org-goto-hydra/body "goto hydra")
-  (" b" org-cite/body "insert cite")
+  (" b" org-cite/body "citations")
   )
 
 (defhydra org-clock-hydra (:exit t :hint nil :idle 1)
