@@ -262,6 +262,37 @@ transclusion is refreshed on save or when the buffer is closed."
 
   (with-eval-after-load 'org-transclusion
     (keymap-set org-transclusion-map "E" #'my/org-transclusion-edit-source))
+
+  ;; Fix: yanked text isn't indented by org-indent-mode until you type.
+  ;;
+  ;; When org-transclusion-mode turns on, it adds `line-prefix' and
+  ;; `wrap-prefix' to the buffer-local `yank-excluded-properties'.  Those
+  ;; are the properties org-indent-mode uses to draw indentation.  So on
+  ;; every yank:
+  ;;   1. the text is inserted,
+  ;;   2. org-indent's after-change hook adds line-prefix/wrap-prefix,
+  ;;   3. `insert-for-yank' then strips them again as "excluded" properties,
+  ;; and the indentation only reappears when the next edit triggers
+  ;; org-indent's refresh.
+  ;;
+  ;; This hook removes those two properties from the excluded list, so
+  ;; org-indent's prefixes survive the yank.  org-transclusion's own
+  ;; properties (org-transclusion-*) stay excluded, so copying from a
+  ;; transclusion still won't paste transclusion markers.  Any stale
+  ;; prefixes carried in the copied text are harmless: org-indent
+  ;; recomputes them on insertion.
+  (add-hook 'org-transclusion-mode-hook
+            (defun my/org-transclusion-keep-indent-props ()
+              ;; The mode hook also runs when the mode is turned off, so
+              ;; only act when turning on.  `yank-excluded-properties' can
+              ;; also be t (exclude everything); leave that case alone.
+              (when (and org-transclusion-mode (listp yank-excluded-properties))
+                ;; Buffer-local, so other buffers are unaffected.  The mode
+                ;; hook runs after org-transclusion has added its entries,
+                ;; so they are present to be removed here.
+                (setq-local yank-excluded-properties
+                            (seq-difference yank-excluded-properties
+                                            '(line-prefix wrap-prefix))))))
   )
 
 (use-package context-notes
@@ -1229,19 +1260,19 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
                  (char-after))))))
 
   (aas-set-snippets 'laas-mode
-                    ;; set condition!
-                    ;; :cond #'my/tex-nonmathp
-                    :cond #'my/nonmath-standalone-dm-p
-                    "dm" '(yas "\\[
+    ;; set condition!
+    ;; :cond #'my/tex-nonmathp
+    :cond #'my/nonmath-standalone-dm-p
+    "dm" '(yas "\\[
                                    `(save-excursion (previous-line)(make-string (current-indentation) ?\s))`$0
                                 \\] ")
-                    :cond #'texmathp ; expand only while in math
-                    "t=" "\\triangleq"
-                    "Sum" '(yas "\\sum\\limits_{$1}^{$2} $0")
-                    "Prod" '(yas "\\prod\\limits_{$1}^{$2} $0")
-                    ;; add accent snippets
-                    :cond #'laas-object-on-left-condition
-                    "qq" (lambda () (interactive) (laas-wrap-previous-object "sqrt")))
+    :cond #'texmathp ; expand only while in math
+    "t=" "\\triangleq"
+    "Sum" '(yas "\\sum\\limits_{$1}^{$2} $0")
+    "Prod" '(yas "\\prod\\limits_{$1}^{$2} $0")
+    ;; add accent snippets
+    :cond #'laas-object-on-left-condition
+    "qq" (lambda () (interactive) (laas-wrap-previous-object "sqrt")))
   )
 
 ;; Used to insert latex environments and math templates
@@ -2543,7 +2574,7 @@ Delete leftover previews from half-edited links inside the span."
      ;; In the agenda buffer (e.g. redraw after clock-in): follow the line's marker.
      ((and (derived-mode-p 'org-agenda-mode) (org-get-at-bol 'org-hd-marker))
       (org-with-point-at (org-get-at-bol 'org-hd-marker)
-                         (my/top-heading-title)))
+        (my/top-heading-title)))
      ;; Time-grid lines and anything else.
      (t "")))
   (defun my/org-agenda-s-or-d-prefix ()
@@ -3403,13 +3434,13 @@ Handles `org-marker' candidates (consult-org-heading), grep candidates
     "Insert a link to heading TARGET: ID, then CUSTOM_ID, then ::*Heading."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                                 (my/org--link-string nil buf)))))
+                (my/org--link-string nil buf)))))
 
   (defun my/embark-org-insert-custom-id-link (target)
     "Insert a link to heading TARGET: ID, then CUSTOM_ID (created if missing)."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                                 (my/org--link-string t buf)))))
+                (my/org--link-string t buf)))))
 
   (defun my/embark-org--heading-marker (target)
     "Return a marker for the Org heading TARGET.
