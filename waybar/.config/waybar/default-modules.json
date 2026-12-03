@@ -52,7 +52,6 @@
     "tooltip-format": "{ifname} via {gwaddr} ",
     "format-linked": "{ifname} (No IP) ",
     "format-disconnected": "Disconnected ⚠",
-    "format-alt": "{ifname}: {ipaddr}/{cidr}",
     "on-click": "kitty_control 'nethogs -a'"
   },
   "bluetooth": {
