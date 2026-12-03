@@ -1,21 +1,12 @@
 #!/usr/bin/env bash
 
-# "$XDG_CONFIG_HOME/i3/generate_i3_monitor_setup"
-# # Reloading sway, reloads shikane; to avoid infinite loop in this case, don't reload sway
-# [[ ! -e /tmp/flag_sway_reloaded ]] && i3-msg reload || rm /tmp/flag_sway_reloaded
-#
-# # Need to restart for i3 & moving workspaces around
-# [[ -z "${WAYLAND_DISPLAY}" ]] && i3-msg restart && "$XDG_CONFIG_HOME/i3/move_i3_workspaces"
-
-# Called by shikane after a profile is applied (sway or i3)
+# Serialize runs: a second invocation waits for the first to finish
+exec 9>"${XDG_RUNTIME_DIR:-/tmp}/postswitch.lock"
+flock 9
 
 "$XDG_CONFIG_HOME/i3/generate_i3_monitor_setup"
 
 if [[ -n "$WAYLAND_DISPLAY" ]]; then
-	# Safe now: shikane is started with `exec`, so a reload doesn't rerun it.
-	# The sway config has no `output` lines, so a reload doesn't change outputs
-	# and doesn't retrigger shikane either.
-	# swaymsg reload
 
 	# Move workspaces that were already created on the wrong output
 	# (your existing script, if it works with swaymsg)
@@ -28,7 +19,10 @@ if [[ -n "$WAYLAND_DISPLAY" ]]; then
 	source "$HOME/bin/helpers/monitor_variables"
 	envsubst <"$XDG_CONFIG_HOME/waybar/config_template.jsonc" \
 		>|"$XDG_CONFIG_HOME/waybar/config.jsonc"
+
+	# Kill any waybar and wait until it's really gone before starting a new one
 	pkill -x waybar
+	while pgrep -x waybar >/dev/null; do sleep 0.1; done
 	setsid -f systemd-cat --identifier=waybar waybar
 else
 	i3-msg reload
