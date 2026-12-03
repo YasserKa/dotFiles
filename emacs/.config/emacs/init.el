@@ -4691,6 +4691,7 @@ With an active region, apply to every item in the region."
 (defhydra org-cite (:exit t :hint nil :idle 1)
   (" i" org-cite-insert "insert cite")
   (" b" #'my/org-citar-cited-by-here                          "notes & papers citing paper")
+  (" o" (lambda () (interactive) (citar-open-files (file-name-base (buffer-file-name)))) "Open file for the citar note in current buffer")
   (" W" #'my/org-citar-where-cited-here                       "where/locations citing paper")
   (" f" #'my/org-citar-cites-here                             "node forwardlinks")
   (" F" (lambda () (interactive) (my/org-citar-cites-here t)) "file forwardlinks")
