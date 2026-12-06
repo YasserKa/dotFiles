@@ -1,0 +1,560 @@
+#!/usr/bin/env bash
+# i3_set_layout — lay out the tiled windows of the focused workspace (i3 / sway)
+#
+# A rewrite of Bob Hepple's i3_set_layout
+#   https://gitlab.com/wef/dotfiles/-/blob/master/bin/i3-set-layout
+# with the same layouts and arguments, plus an fzf picker.
+#
+# Usage:
+#   i3-set-layout                          pick a layout with fzf
+#   i3-set-layout LAYOUT                   apply a layout
+#   i3-set-layout cols N | rows N          grid with N windows per row / column
+#   i3-set-layout list                     list the layouts
+#   i3-set-layout menu-cmd                 print the picker as one shell command
+#   i3-set-layout -v LAYOUT                show the IPC commands
+#
+# LAYOUT: h(orizontal) v(ertical) m(onocle) M(onocle) vmv mvm vtt vtb
+#         s(piral) c(ols)/g(rid) N  r(ows) N  t(abbed)
+# "1" in the diagrams is the focused window; the rest keep their order.
+#
+# What's different from the original:
+#   * No directional commands (move left/right, focus right, focus parent).
+#     At the edge of a workspace those jump to the next monitor, which is
+#     what pulled windows in from (and pushed them to) your other outputs.
+#   * No round trip through a temporary workspace "_", which sway may create
+#     on another output.
+#   * Every command targets a window by [con_id=…] on the focused workspace,
+#     windows are regrouped with temporary marks, and each step is one IPC
+#     message (one redraw). Works on sway with tabbed/stacked containers too.
+#
+# Env: I3_LAYOUT_RATIO  size of the big window in monocle/vtt/vtb (default 50)
+
+set -euo pipefail
+
+VERSION=20261206
+RATIO=${I3_LAYOUT_RATIO:-50}
+DEBUG=0
+MAX_GRID=10
+PROG=${0##*/}
+
+if [[ -n ${SWAYSOCK:-} || ${XDG_CURRENT_DESKTOP:-} == sway ]]; then MSG=swaymsg; else MSG=i3-msg; fi
+
+die() {
+	echo "$PROG: $*" >&2
+	exit 1
+}
+
+# key <TAB> description — the menu entries
+MENU=(
+	"monocle	1 on the left, the rest stacked on the right"
+	"Monocle	Two big windows, the rest stacked on the right"
+	"vmv	Stacks left and right, a big window in the middle"
+	"mvm	Big windows left and right, a stack in the middle"
+	"vtt	1 on top, the rest side by side below"
+	"vtb	1 at the bottom, the rest side by side above"
+	"spiral	Each window takes half of the space that is left"
+	"horizontal	All windows side by side"
+	"vertical	All windows on top of each other"
+	"cols 2	Grid, 2 windows per row"
+	"cols 3	Grid, 3 windows per row"
+	"rows 2	Grid, 2 windows per column"
+	"rows 3	Grid, 3 windows per column"
+	"tabbed	One window at a time, tabs for the rest"
+)
+
+# ---------------------------------------------------------------- IPC
+
+run() { # one batch = one IPC message = one redraw
+	(($#)) || return 0
+	local IFS=';' out
+	((DEBUG)) && printf '%s %s\n' "$MSG" "$@" >&2
+	out=$($MSG "$*" 2>&1) || true
+	((DEBUG)) && [[ $out == *'"success": false'* || $out == *'"success":false'* ]] && echo "$out" >&2
+	return 0
+}
+
+# Sets TREE WS_ID MASTER ANCHOR LEAVES[] for the focused workspace.
+#   MASTER: last focused tiled window (works when a floating picker has focus)
+#   ANCHOR: the shallowest window; everything is regrouped next to it
+read_state() {
+	local ws state
+	ws=$($MSG -t get_workspaces | jq -r '.[] | select(.focused) | .name')
+	[[ -n $ws ]] || die "no focused workspace"
+	TREE=$($MSG -t get_tree)
+	state=$(jq -r --arg ws "$ws" '
+    def is_window: .type == "con" and (.nodes | length) == 0
+                   and (.window != null or .shell != null);
+    def leaves($d): if (.nodes | length) == 0
+                    then (select(is_window) | {id, d: $d})
+                    else .nodes[] | leaves($d + 1) end;
+    def last_focused:
+      if (.nodes | length) == 0 then .id
+      else . as $n
+        | ([ .focus[] as $f | $n.nodes[] | select(.id == $f) ][0] // .nodes[0])
+        | last_focused
+      end;
+    first(recurse(.nodes[]?) | select(.type == "workspace" and .name == $ws)) as $w
+    | [ $w | leaves(0) ] as $ld
+    | [ $ld[].id ] as $l
+    | ( if ($w.nodes | length) > 0 then ($w | last_focused) else null end ) as $f
+    | ( if $f != null and any($l[]; . == $f) then $f else ($l[0] // "") end ) as $m
+    | ( if ($ld | length) > 0 then ($ld | min_by(.d) | .id) else "" end ) as $a
+    | "\($w.id)\n\($m)\n\($a)\n\($l | map(tostring) | join(" "))"
+  ' <<<"$TREE")
+	{
+		read -r WS_ID
+		read -r MASTER
+		read -r ANCHOR
+		read -ra LEAVES
+	} <<<"$state"
+}
+
+path_to() { # container ids from the workspace down to window $1
+	jq -r --argjson ws "$WS_ID" --argjson id "$1" '
+    def p($id): if .id == $id then [.id] else (.nodes[]? | p($id)) as $x | [.id] + $x end;
+    first(recurse(.nodes[]?) | select(.id == $ws)) | first(p($id)) | map(tostring) | join(" ")
+  ' <<<"$TREE"
+}
+
+# Containers that are the only child of a split container, top-down.
+# "split none" on each removes the redundant wrapper above it (sway 1.8+;
+# i3 drops such wrappers by itself and just rejects the command).
+redundant() {
+	$MSG -t get_tree | jq -r --argjson ws "$WS_ID" '
+    first(recurse(.nodes[]?) | select(.id == $ws))
+    | recurse(.nodes[]?) | select(.type == "con" and (.nodes | length) == 1)
+    | .nodes[0].id'
+}
+
+# ---------------------------------------------------------------- builder
+#
+# A layout is:
+#   ORDER  window ids in final order (index 0 = "1" in the diagrams)
+#   OUTER  layout of the top container: splith | splitv | tabbed
+#   OPS    "i split n": wrap window i in a new split, then pull the next
+#          n-1 windows into it. Nesting comes from applying ops in sequence.
+#   RES    "i dim pct": size of window i (or the container holding it) along
+#          width|height, in percent of its parent.
+
+# split -> the dimension it divides
+dim_of() { [[ $1 == splith ]] && echo width || echo height; }
+
+group() { # start count split — wrap a run of windows, equal sizes inside
+	local s=$1 c=$2 o=$3 d j
+	((c > 1)) || return 0
+	d=$(dim_of "$o")
+	OPS+=("$s $o $c")
+	for ((j = 0; j < c; j++)); do RES+=("$((s + j)) $d $(share "$j" "$c")"); done
+}
+
+outer() { # start:pct … — sizes of the top-level groups
+	local d x
+	d=$(dim_of "$OUTER")
+	for x; do RES+=("${x%%:*} $d ${x##*:}"); done
+}
+
+share() { # i n — i-th of n near-equal integer percentages that sum to 100
+	echo $((100 / $2 + ($1 < 100 % $2 ? 1 : 0)))
+}
+
+outer_equal() { # start … — equal top-level groups
+	local x a=() i=0
+	for x; do a+=("$x:$(share $((i++)) $#)"); done
+	outer "${a[@]}"
+}
+
+build() {
+	local -a cmds=() path=()
+	local tag="_isl$$_" n=${#ORDER[@]} i j s o c d p id op
+
+	# 1. flatten: all windows side by side, in ORDER, next to the anchor
+	for id in "${ORDER[@]}"; do cmds+=("[con_id=$id] fullscreen disable"); done
+	# tabbed/stacked ancestors would leave a stray tab bar around the result
+	read -ra path <<<"$(path_to "$ANCHOR")"
+	for id in "${path[@]:1}"; do cmds+=("[con_id=$id] layout splith"); done
+	for i in "${!ORDER[@]}"; do cmds+=("[con_id=${ORDER[i]}] mark --add $tag$i"); done
+	if [[ $ANCHOR != "${ORDER[0]}" ]]; then
+		cmds+=("[con_id=$ANCHOR] mark --add ${tag}a")
+		cmds+=("[con_id=${ORDER[0]}] move container to mark ${tag}a")
+	fi
+	for ((i = 1; i < n; i++)); do
+		cmds+=("[con_id=${ORDER[i]}] move container to mark $tag$((i - 1))")
+	done
+	run "${cmds[@]}"
+
+	# 2. structure
+	cmds=("[con_id=${ORDER[0]}] layout $OUTER")
+	for op in "${OPS[@]}"; do
+		read -r s o c <<<"$op"
+		cmds+=("[con_id=${ORDER[s]}] $o")
+		for ((j = 1; j < c; j++)); do
+			cmds+=("[con_id=${ORDER[s + j]}] move container to mark $tag$((s + j - 1))")
+		done
+	done
+	run "${cmds[@]}"
+
+	# 3. sizes (a resize nudges the neighbours, so a few passes), focus, cleanup
+	cmds=()
+	if ((${#RES[@]})); then
+		for p in 1 2 3; do
+			for op in "${RES[@]}"; do
+				read -r i d s <<<"$op"
+				cmds+=("[con_id=${ORDER[i]}] resize set $d $s ppt")
+			done
+		done
+	fi
+	cmds+=("[con_id=$MASTER] focus")
+	for i in "${!ORDER[@]}"; do cmds+=("unmark $tag$i"); done
+	cmds+=("unmark ${tag}a")
+	run "${cmds[@]}"
+
+	# 4. drop wrappers left behind, so repeated use doesn't nest deeper
+	cmds=()
+	for id in $(redundant); do cmds+=("[con_id=$id] split none"); done
+	[[ $MSG == swaymsg ]] && run "${cmds[@]}"
+	return 0
+}
+
+# ---------------------------------------------------------------- layouts
+
+apply_layout() { # layout [N]
+	local layout=$1 N=${2:-} id
+	read_state
+	local n=${#LEAVES[@]}
+	((n >= 2)) || die "too few tiled windows in the current workspace"
+
+	ORDER=("$MASTER")
+	for id in "${LEAVES[@]}"; do [[ $id != "$MASTER" ]] && ORDER+=("$id"); done
+	OPS=() RES=() OUTER=splith
+	local R=$RATIO r=$((100 - RATIO)) i k
+
+	# small window counts degrade to simpler layouts
+	case $layout in
+		Monocle) ((n < 4)) && layout=horizontal ;;
+		mvm) ((n < 3)) && layout=horizontal ;;
+	esac
+
+	case $layout in
+		horizontal | vertical)
+			[[ $layout == vertical ]] && OUTER=splitv
+			outer_equal $(seq 0 $((n - 1)))
+			;;
+		monocle) # 1 | stack
+			group 1 $((n - 1)) splitv
+			outer "0:$R" "1:$r"
+			;;
+		Monocle) # 1 | 2 | stack
+			group 2 $((n - 2)) splitv
+			outer 0:33 1:33 2:34
+			;;
+		vmv) # stack | big | stack
+			local st=$(((n - 1) / 2)) starts=()
+			if ((st > 0)); then
+				group 0 "$st" splitv
+				starts+=(0)
+			fi
+			starts+=("$st")
+			if ((n - st - 1 > 0)); then
+				group $((st + 1)) $((n - st - 1)) splitv
+				starts+=($((st + 1)))
+			fi
+			outer_equal "${starts[@]}"
+			;;
+		mvm) # big | stack | big
+			group 1 $((n - 2)) splitv
+			outer 0:33 1:34 $((n - 1)):33
+			;;
+		vtt) # big on top, row below
+			OUTER=splitv
+			group 1 $((n - 1)) splith
+			outer "0:$R" "1:$r"
+			;;
+		vtb) # row on top, big at the bottom
+			OUTER=splitv
+			ORDER=("${ORDER[@]:1}" "$MASTER")
+			group 0 $((n - 1)) splith
+			outer "0:$r" "$((n - 1)):$R"
+			;;
+		spiral) # 1 | (2 / (3 | (4 / …)))
+			for ((k = 1; k <= n - 2; k++)); do
+				((k % 2)) && OPS+=("$k splitv $((n - k))") || OPS+=("$k splith $((n - k))")
+			done
+			for ((k = 0; k <= n - 2; k++)); do
+				((k % 2)) && RES+=("$k height 50") || RES+=("$k width 50")
+			done
+			;;
+		cols | rows) # N per row (cols) or per column (rows)
+			local inner=splith g=$(((n + N - 1) / N)) starts=()
+			[[ $layout == rows ]] && inner=splitv
+			if ((g == 1)); then
+				OUTER=$inner
+				outer_equal $(seq 0 $((n - 1)))
+			else
+				[[ $inner == splith ]] && OUTER=splitv || OUTER=splith
+				for ((i = 0; i < n; i += N)); do
+					group "$i" $((n - i < N ? n - i : N)) "$inner"
+					starts+=("$i")
+				done
+				outer_equal "${starts[@]}"
+			fi
+			;;
+		tabbed)
+			OUTER=tabbed
+			;;
+	esac
+
+	build
+}
+
+# ---------------------------------------------------------------- diagrams
+
+diagram() {
+	case $1 in
+		monocle)
+			cat <<'EOF'
+┌───────────┬───────────┐
+│           │     2     │
+│           ├───────────┤
+│     1     │     3     │
+│           ├───────────┤
+│           │     4     │
+└───────────┴───────────┘
+EOF
+			;;
+		Monocle)
+			cat <<'EOF'
+┌───────┬───────┬───────┐
+│       │       │   3   │
+│       │       ├───────┤
+│   1   │   2   │   4   │
+│       │       ├───────┤
+│       │       │   5   │
+└───────┴───────┴───────┘
+EOF
+			;;
+		vmv)
+			cat <<'EOF'
+┌───────┬───────┬───────┐
+│   1   │       │   5   │
+├───────┤       ├───────┤
+│   2   │   4   │   6   │
+├───────┤       ├───────┤
+│   3   │       │   7   │
+└───────┴───────┴───────┘
+EOF
+			;;
+		mvm)
+			cat <<'EOF'
+┌───────┬───────┬───────┐
+│       │   2   │       │
+│       ├───────┤       │
+│   1   │   3   │   5   │
+│       ├───────┤       │
+│       │   4   │       │
+└───────┴───────┴───────┘
+EOF
+			;;
+		vtt)
+			cat <<'EOF'
+┌───────────────────────┐
+│                       │
+│           1           │
+├───────┬───────┬───────┤
+│   2   │   3   │   4   │
+└───────┴───────┴───────┘
+EOF
+			;;
+		vtb)
+			cat <<'EOF'
+┌───────┬───────┬───────┐
+│   2   │   3   │   4   │
+├───────┴───────┴───────┤
+│           1           │
+│                       │
+└───────────────────────┘
+EOF
+			;;
+		spiral)
+			cat <<'EOF'
+┌───────────┬───────────┐
+│           │     2     │
+│           ├─────┬─────┤
+│     1     │     │  4  │
+│           │  3  ├──┬──┤
+│           │     │5 │6 │
+└───────────┴─────┴──┴──┘
+EOF
+			;;
+		horizontal)
+			cat <<'EOF'
+┌─────┬─────┬─────┬─────┐
+│     │     │     │     │
+│  1  │  2  │  3  │  4  │
+│     │     │     │     │
+└─────┴─────┴─────┴─────┘
+EOF
+			;;
+		vertical)
+			cat <<'EOF'
+┌───────────────────────┐
+│           1           │
+├───────────────────────┤
+│           2           │
+├───────────────────────┤
+│           3           │
+└───────────────────────┘
+EOF
+			;;
+		"cols 2")
+			cat <<'EOF'
+┌───────────┬───────────┐
+│     1     │     2     │
+├───────────┼───────────┤
+│     3     │     4     │
+└───────────┴───────────┘
+EOF
+			;;
+		"cols 3")
+			cat <<'EOF'
+┌───────┬───────┬───────┐
+│   1   │   2   │   3   │
+├───────┼───────┼───────┤
+│   4   │   5   │   6   │
+└───────┴───────┴───────┘
+EOF
+			;;
+		"rows 2")
+			cat <<'EOF'
+┌───────────┬───────────┐
+│     1     │     3     │
+├───────────┼───────────┤
+│     2     │     4     │
+└───────────┴───────────┘
+EOF
+			;;
+		"rows 3")
+			cat <<'EOF'
+┌───────┬───────┬───────┐
+│   1   │   4   │   7   │
+├───────┼───────┼───────┤
+│   2   │   5   │   8   │
+├───────┼───────┼───────┤
+│   3   │   6   │   9   │
+└───────┴───────┴───────┘
+EOF
+			;;
+		tabbed)
+			cat <<'EOF'
+┌───────┬───────┬───────┐
+│  [1]  │   2   │   3   │
+├───────┴───────┴───────┤
+│           1           │
+└───────────────────────┘
+EOF
+			;;
+	esac
+}
+
+# ---------------------------------------------------------------- fzf menu
+
+# The menu is one self-contained shell command, so it can run in another
+# shell, e.g. a popup terminal:  i3-set-layout items | fzf … | i3-set-layout pick
+
+items() { # the menu entries, as fzf input
+	local entry key desc
+	# multi-line items (fzf 0.53+): name, description and the diagram itself
+	for entry in "${MENU[@]}"; do
+		IFS=$'\t' read -r key desc <<<"$entry"
+		printf '\e[1m%s\e[0m\t\e[2m%s\e[0m\n%s\0' "$key" "$desc" \
+			"$(diagram "$key" | sed 's/^/   /')"
+	done
+}
+
+menu_cmd() { # print the full picker command line
+	local self opts=(--ansi --delimiter='\t' --nth=1 --prompt='layout> '
+		--height=100% --reverse --no-multi --tiebreak=index --read0 --highlight-line --preview '' --gap)
+	self=$(printf '%q' "$(realpath "$0")")
+	printf '%s items | fzf %s| %s pick\n' "$self" "$(printf '%q ' "${opts[@]}")" "$self"
+}
+
+pick() { # read fzf's selection on stdin and apply it
+	local key
+	key=$(head -n1 | sed 's/\x1b\[[0-9;]*m//g' | cut -f1)
+	[[ -n $key ]] || exit 0
+	# Apply after the picker's terminal has closed, so a popup terminal
+	# (tiled or floating) doesn't count as one of the windows.
+	# shellcheck disable=SC2086
+	setsid -f bash -c 'sleep 0.15; exec "$0" "$@"' "$(realpath "$0")" $key >/dev/null 2>&1
+}
+
+menu() {
+	command -v fzf >/dev/null || die "fzf not found"
+	local cmd
+	cmd=$(menu_cmd)
+	eval_interactive_cmd --floating --geometry 'fullscreen toggle' "$cmd"
+}
+
+usage() { sed -n '2,29p' "$0" | sed 's/^# \{0,1\}//'; }
+
+# ---------------------------------------------------------------- main
+
+layout="" N=""
+while (($#)); do
+	arg=$1
+	shift
+	case $arg in
+		-v | --verbose) DEBUG=1 ;;
+		-V | --version)
+			echo "$PROG: Version $VERSION"
+			exit 0
+			;;
+		-h | --help | help)
+			usage
+			exit 0
+			;;
+		menu | fzf) layout=menu ;;
+		list)
+			for e in "${MENU[@]}"; do printf '%-11s %s\n' "${e%%$'\t'*}" "${e#*$'\t'}"; done
+			exit 0
+			;;
+		diagram)
+			diagram "${1:-}"
+			exit 0
+			;;
+		items)
+			items
+			exit 0
+			;;
+		menu-cmd)
+			menu_cmd
+			exit 0
+			;;
+		pick)
+			pick
+			exit 0
+			;;
+		vmv | mvm | vtt | vtb) layout=$arg ;;
+		t*) layout=tabbed ;;
+		v*) layout=vertical ;;
+		h*) layout=horizontal ;;
+		m*) layout=monocle ;;
+		M*) layout=Monocle ;;
+		s*) layout=spiral ;;
+		g* | c* | r*)
+			[[ $arg == r* ]] && layout=rows || layout=cols
+			N=${1:-}
+			shift || true
+			[[ $N =~ ^[0-9]+$ ]] && ((N >= 1 && N <= MAX_GRID)) ||
+				die "$layout needs a number of windows per ${layout%s} (1-$MAX_GRID)"
+			;;
+		*)
+			usage >&2
+			exit 1
+			;;
+	esac
+done
+
+case ${layout:-menu} in
+	menu) menu ;;
+	*) apply_layout "$layout" "$N" ;;
+esac
