@@ -291,6 +291,7 @@ ebook-tools # Tools for accessing and converting various ebook file formats
 xournalpp # Handwriting notetaking software with PDF annotation support
 diff-pdf # Visually comparing two PDF files
 qpdf # PDF transformation software
+ocrmypdf # Add OCR text layer to scanned PDF files
 
 # Utility
 dictd # Online dictionary client & server

@@ -1497,7 +1497,7 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
   (use-package my-open-elsewhere
     :straight nil
     :config
-    (dolist (cmd '(my/org-backlinks my/org-forward-links my/consult-org-agenda-by-priority))
+    (dolist (cmd '(my/org-backlinks my/org-forward-links my/consult-org-agenda-by-priority my/consult-org-agenda-by-schedule))
       (add-to-list 'my/open-elsewhere-commands cmd))
     (my/open-elsewhere-global-mode 1)
     (with-eval-after-load 'embark
