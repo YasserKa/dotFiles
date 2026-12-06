@@ -18,7 +18,6 @@
   (setq straight-check-for-modifications '(find-when-checking
                                            check-on-save)
         straight-vc-git-default-clone-depth 2)
-  (when (daemonp) (setq straight-build-dir (concat "build" "_" (daemonp))))
   (load bootstrap-file nil 'nomessage))
 
 (setq straight-use-package-by-default t)

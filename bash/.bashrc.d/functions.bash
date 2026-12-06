@@ -124,22 +124,27 @@ orphans() {
 # Used for tmuxp
 # Can't be used directly in tmuxp because of how YAML processes the single quotes
 update_emacs() {
+	local init_dir="$XDG_CONFIG_HOME/emacs"
+	local sock
+
+	# 1. Stop the daemons first so nothing else touches the shared build while it updates
+	for sock in "$EMACS_ORG_SOCKET" "$EMACS_DEFAULT_SOCKET"; do
+		emacsclient --socket-name="$sock" --eval '(progn (save-some-buffers t) (kill-emacs))' 2>/dev/null
+	done
+
+	# 2. Pull, rebuild and update grammars once, in the terminal so prompts are answerable.
+	#    If anything errors, Emacs stays open so you can inspect it.
+	command emacs -nw --init-directory "$init_dir" --eval "
+	(progn
+	  (straight-pull-all)
+	  (straight-check-all)
+	  (mapc #'treesit-install-language-grammar
+	        (mapcar #'car treesit-language-source-alist))
+	  (kill-emacs))" || return
+
+	# 3. Start the daemons again, one after the other; they load the already-updated build
 	emacs
 	org
-
-	# Updating treesitters
-	emacsclient --socket-name="$EMACS_ORG_SOCKET" --eval "(mapc #'treesit-install-language-grammar (mapcar #'car treesit-language-source-alist))"
-	# Open Emacs for each server to track status
-
-	emacs_update_code="
-	(if (featurep 'straight)
-  (straight-pull-all)))"
-	emacsclient --socket-name="$EMACS_ORG_SOCKET" --eval "$emacs_update_code" &
-	disown
-	emacsclient --socket-name="$EMACS_DEFAULT_SOCKET" --eval "$emacs_update_code" &
-	disown
-	command emacs --init-directory "$XDG_CONFIG_HOME/emacs" --eval="$emacs_update_code" &
-	disown
 }
 alias upgrade_system="tmuxp load system_upgrade"
 
