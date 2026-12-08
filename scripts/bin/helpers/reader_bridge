@@ -7,7 +7,7 @@ import json, os, socket, subprocess, unicodedata
 HOME = Path.home()
 MANIFEST = HOME / "Documents/zotero_papers_mirror/.zotero-mirror-manifest.json"
 REF_PANEL = str(HOME / ".config/zathura/ref-panel")
-LOG = HOME / "reader-bridge.log"
+LOG = f"{os.getenv('XDG_CACHE_HOME')}/reader-bridge.log"
 TABLET_ROOTS = [
     "/sdcard/syncthing/papers_structured",
     "/storage/emulated/0/syncthing/papers_structured",  # same folder, other spelling
