@@ -43,6 +43,12 @@ $pkg: pacman --query --explicit --quiet | fzf --bind 'enter:accept+execute(ydoto
 # List user started timers
 systemctl list-timers --user
 
+# Follow the log of a systemd service
+journalctl --follow <scope> --unit=<service>
+
+$scope: printf '%s\n' --system --user
+$service: systemctl $scope list-units --type=service --all --no-legend --plain --- --column 1 --delimiter '\s+'
+
 % Code patches
 
 # Create patch
@@ -110,6 +116,9 @@ blueman-manager
 
 # Android device mount
 mkdir "$HOME/mnt" && aft-mtp-mount "$HOME/mnt"
+
+# Android adb connect
+adb devices
 
 # Paste image from clipboard to file
 xclip -selection clipboard -t image/png -o >| ./clipboard.png
