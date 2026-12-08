@@ -2023,8 +2023,15 @@ Made for `org-tab-first-hook' in evil-mode."
 Keywords not listed here come right after these; entries without
 any TODO keyword come last.")
 
+  (defun my/org-sort--time (prop)
+    "Return the time in PROP (\"SCHEDULED\" or \"DEADLINE\") as seconds.
+Return +infinity if the entry has none, so it sorts last."
+    (let ((ts (org-entry-get nil prop)))
+      (if ts (org-time-string-to-seconds ts) 1.0e+INF)))
+
   (defun my/org-sort--key ()
-    "Return a numeric sort key for the entry at point: state, then priority."
+    "Return the sort key for the entry at point.
+A list: (DONE-P SCHEDULED DEADLINE STATE-RANK PRIORITY)."
     (let* ((state (org-get-todo-state))
            (n (length my/org-sort-todo-order))
            (state-rank (cond ((null state) (1+ n))   ; non-TODO entries last
@@ -2034,7 +2041,17 @@ any TODO keyword come last.")
            ;; Priority cookie as a char (?A, ?B, ...); none sorts after all.
            (priority (or (org-element-property :priority (org-element-at-point))
                          256)))
-      (+ (* state-rank 1000) priority)))
+      (list (if (member state org-done-keywords) 1 0)
+            (my/org-sort--time "SCHEDULED")
+            (my/org-sort--time "DEADLINE")
+            state-rank
+            priority)))
+
+  (defun my/org-sort--key< (a b)
+    "Non-nil if key A sorts before key B, comparing field by field."
+    (cl-loop for x in a
+             for y in b
+             unless (= x y) return (< x y)))
 
   (defun my/org-sort--refold (parent)
     "Fold the sorted entries back up.
@@ -2049,9 +2066,13 @@ for a top-level sort."
         (org-fold-show-children))))
 
   (defun my/org-sort (&optional arg)
-    "Sort entries by TODO state, then by priority.
-State order: NEXT, BLOCKED, TODO, DONE, CANCELED, then entries with
-no TODO keyword.  Within each state: A, B, C, D, then no priority.
+    "Sort entries by date, then TODO state, then priority.
+Entries in a done state (DONE, CANCELED) always come last.
+Otherwise the earliest SCHEDULED date comes first, with unscheduled
+entries after all scheduled ones; ties go to the earliest DEADLINE,
+again with entries without one last.  Then by state: NEXT, BLOCKED,
+TODO, DONE, CANCELED, other keywords, then entries with no TODO
+keyword.  Then by priority: A, B, C, D, then no priority.
 
 By default, sort the heading at point together with its siblings.
 With a prefix ARG (\\[universal-argument]), sort its children instead.
@@ -2071,11 +2092,11 @@ Afterwards, point is on the first of the sorted headings."
       (if parent
           (progn
             (goto-char parent)
-            (org-sort-entries nil ?f #'my/org-sort--key #'<))
+            (org-sort-entries nil ?f #'my/org-sort--key #'my/org-sort--key<))
         (let ((transient-mark-mode t))
           (push-mark (point-min) t t)
           (goto-char (point-max))
-          (org-sort-entries nil ?f #'my/org-sort--key #'<)
+          (org-sort-entries nil ?f #'my/org-sort--key #'my/org-sort--key<)
           (deactivate-mark)))
       ;; Refold now, and once more after the command has finished, in
       ;; case Org's folding code unfolds the re-inserted text afterwards.
@@ -2602,7 +2623,7 @@ Delete leftover previews from half-edited links inside the span."
      ;; In the agenda buffer (e.g. redraw after clock-in): follow the line's marker.
      ((and (derived-mode-p 'org-agenda-mode) (org-get-at-bol 'org-hd-marker))
       (org-with-point-at (org-get-at-bol 'org-hd-marker)
-        (my/top-heading-title)))
+                         (my/top-heading-title)))
      ;; Time-grid lines and anything else.
      (t "")))
   (defun my/org-agenda-s-or-d-prefix ()
@@ -3462,13 +3483,13 @@ Handles `org-marker' candidates (consult-org-heading), grep candidates
     "Insert a link to heading TARGET: ID, then CUSTOM_ID, then ::*Heading."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                (my/org--link-string nil buf)))))
+                                 (my/org--link-string nil buf)))))
 
   (defun my/embark-org-insert-custom-id-link (target)
     "Insert a link to heading TARGET: ID, then CUSTOM_ID (created if missing)."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                (my/org--link-string t buf)))))
+                                 (my/org--link-string t buf)))))
 
   (defun my/embark-org--heading-marker (target)
     "Return a marker for the Org heading TARGET.
