@@ -52,6 +52,28 @@
   (format "<div>%s</div>"
           (my/latex-to-mathml (org-remove-indentation (org-element-property :value env)))))
 
+;;;; Description lists
+
+(defun my/clip--descriptive-p (plain-list)
+  "Non-nil if PLAIN-LIST is a description list (- Term :: definition)."
+  (eq (org-element-property :type plain-list) 'descriptive))
+
+(defun my/clip-plain-list (plain-list contents info)
+  "Export description lists as an ordinary bullet list."
+  (if (my/clip--descriptive-p plain-list)
+      (format "<ul>\n%s</ul>" contents)
+    (org-html-plain-list plain-list contents info)))
+
+(defun my/clip-item (item contents info)
+  "Export a description item as \"<strong>Term</strong>: definition\"."
+  (if (not (my/clip--descriptive-p (org-export-get-parent item)))
+      (org-html-item item contents info)
+    (let ((tag (org-element-property :tag item))
+          (body (string-trim (or contents ""))))
+      (if tag
+          (format "<li><strong>%s</strong>: %s</li>\n" (org-export-data tag info) body)
+        (format "<li>%s</li>\n" body)))))
+
 ;;;; Before parsing: quotes and image widths
 
 (defun my/org-md-quotes-to-blocks (backend)
@@ -206,6 +228,9 @@
               "<code\\b"
               "<code style=\"font-family: monospace, monospace; font-size: 1em;\""
               html t))
+  ;; A <br /> right before a closing tag only adds an empty line
+  (setq html (replace-regexp-in-string
+              "<br */?>\\(\\s-*</\\(?:li\\|dd\\|p\\)>\\)" "\\1" html))
   (setq html (my/clip-embed-images html info))
   (setq html (if my/clip-embed-attachments
                  (my/clip-embed-links html info)
@@ -216,7 +241,9 @@
 
 (org-export-define-derived-backend 'html-clip 'html
   :translate-alist '((latex-fragment    . my/clip-latex-fragment)
-                     (latex-environment . my/clip-latex-environment))
+                     (latex-environment . my/clip-latex-environment)
+                     (plain-list        . my/clip-plain-list)
+                     (item              . my/clip-item))
   :filters-alist '((:filter-final-output . my/clip-inline-code-style)))
 
 (add-hook 'org-export-before-parsing-functions #'my/org-attr-org-width-to-html)
