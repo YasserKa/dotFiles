@@ -4575,6 +4575,7 @@ With an active region, apply to every item in the region."
   (" a" org-agenda "agenda")
   (" A" (lambda() (interactive) (org-agenda nil "a")) "default agenda")
   (" p" org-set-property "set property")
+  (" P" hydra-present/body "Presentation")
   (" g" org-goto-hydra/body "goto hydra")
   (" b" org-cite/body "citations")
   )
@@ -4592,6 +4593,34 @@ With an active region, apply to every item in the region."
   (" d" org-clock-display "display subtree times")
   (" v" my/org-columns-buffer  "column view")
   )
+
+(defun my/present-next ()
+  (interactive)
+  (widen)
+  (org-forward-heading-same-level 1)
+  (org-narrow-to-subtree)
+  (org-show-subtree))
+
+(defun my/present-prev ()
+  (interactive)
+  (widen)
+  (org-backward-heading-same-level 1)
+  (org-narrow-to-subtree)
+  (org-show-subtree))
+
+(defhydra hydra-present (:color amaranth
+                         :body-pre (progn (setq hydra-is-helpful nil)
+                                          (org-narrow-to-subtree)
+                                          (org-show-subtree)
+                                          (text-scale-set 3))
+                         :post (progn (setq hydra-is-helpful t)
+                                      (widen)
+                                      (text-scale-set 0)))
+  ("j" my/present-next)
+  ("k" my/present-prev)
+  ("+" text-scale-increase)
+  ("-" text-scale-decrease)
+  ("q" nil :color blue))
 
 (defun get-open-org-files ()
   "Return a list of files from open buffers that are in org-mode with an active element cache."
