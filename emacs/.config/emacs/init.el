@@ -4754,9 +4754,9 @@ With an active region, apply to every item in the region."
   ;; (setenv "LSP_USE_PLISTS" "true")
   (setq lsp-keymap-prefix "C-c l")
   :custom
-  ;; (lsp-use-plist t)
+  (lsp-use-plist t)
   (read-process-output-max (* 1024 1024))
-  ;; (lsp-auto-guess-root t)
+  (lsp-auto-guess-root t)
   (lsp-log-io nil)
   ;; (lsp-restart 'auto-restart)
   ;; (lsp-enable-symbol-highlighting nil)
@@ -4801,7 +4801,7 @@ With an active region, apply to every item in the region."
                             (require 'lsp-pyright)
                             (lsp)))
   :config
-  ;; (setq lsp-pyright-diagnostic-mode "workspace")
+  (setq lsp-pyright-diagnostic-mode "workspace")
   )
 
 (setq treesit-language-source-alist
