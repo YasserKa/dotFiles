@@ -2,4 +2,4 @@
 # name: refactor
 # key: refactor
 # --
-refactor($1): $2
+refactor${1:$(my/yas-scope-paren "(")}$1${1:$(my/yas-scope-paren ")")}: ${2:$$(my/yas-refresh-mirrors)}

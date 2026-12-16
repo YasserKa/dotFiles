@@ -497,6 +497,23 @@ and (char-before (1- (point))) is the char before it."
   :config
   (yas-global-mode t)
   (use-package yasnippet-snippets)
+
+  ;; Functions Used by Git snippets (e.g., feat)
+  (defun my/yas-scope-paren (paren)
+    "Return PAREN, or \"\" once field 1 was left empty."
+    (let* ((snippet (car (yas-active-snippets)))
+           (field (and snippet (yas--snippet-active-field snippet))))
+      (if (and (equal yas-text "")
+               field
+               (not (eql (yas--field-number field) 1)))
+          ""
+        paren)))
+
+  (defun my/yas-refresh-mirrors ()
+    "Update the mirrors of the current snippet; insert nothing."
+    (let ((snippet (car (yas-active-snippets))))
+      (when snippet (yas--update-mirrors snippet)))
+    nil)
   )
 
 (use-package abbrev
@@ -2623,7 +2640,7 @@ Delete leftover previews from half-edited links inside the span."
      ;; In the agenda buffer (e.g. redraw after clock-in): follow the line's marker.
      ((and (derived-mode-p 'org-agenda-mode) (org-get-at-bol 'org-hd-marker))
       (org-with-point-at (org-get-at-bol 'org-hd-marker)
-                         (my/top-heading-title)))
+        (my/top-heading-title)))
      ;; Time-grid lines and anything else.
      (t "")))
   (defun my/org-agenda-s-or-d-prefix ()
@@ -3483,13 +3500,13 @@ Handles `org-marker' candidates (consult-org-heading), grep candidates
     "Insert a link to heading TARGET: ID, then CUSTOM_ID, then ::*Heading."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                                 (my/org--link-string nil buf)))))
+                (my/org--link-string nil buf)))))
 
   (defun my/embark-org-insert-custom-id-link (target)
     "Insert a link to heading TARGET: ID, then CUSTOM_ID (created if missing)."
     (let ((buf (current-buffer)))
       (insert (org-with-point-at (my/embark-org--heading-marker target)
-                                 (my/org--link-string t buf)))))
+                (my/org--link-string t buf)))))
 
   (defun my/embark-org--heading-marker (target)
     "Return a marker for the Org heading TARGET.
@@ -4609,13 +4626,13 @@ With an active region, apply to every item in the region."
   (org-show-subtree))
 
 (defhydra hydra-present (:color amaranth
-                         :body-pre (progn (setq hydra-is-helpful nil)
-                                          (org-narrow-to-subtree)
-                                          (org-show-subtree)
-                                          (text-scale-set 3))
-                         :post (progn (setq hydra-is-helpful t)
-                                      (widen)
-                                      (text-scale-set 0)))
+                                :body-pre (progn (setq hydra-is-helpful nil)
+                                                 (org-narrow-to-subtree)
+                                                 (org-show-subtree)
+                                                 (text-scale-set 3))
+                                :post (progn (setq hydra-is-helpful t)
+                                             (widen)
+                                             (text-scale-set 0)))
   ("j" my/present-next)
   ("k" my/present-prev)
   ("+" text-scale-increase)

@@ -2,4 +2,4 @@
 # name: perf
 # key: perf
 # --
-perf($1): $2
+perf${1:$(my/yas-scope-paren "(")}$1${1:$(my/yas-scope-paren ")")}: ${2:$$(my/yas-refresh-mirrors)}

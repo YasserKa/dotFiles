@@ -2,4 +2,4 @@
 # name: feat
 # key: feat
 # --
-feat($1): $2
+feat${1:$(my/yas-scope-paren "(")}$1${1:$(my/yas-scope-paren ")")}: ${2:$$(my/yas-refresh-mirrors)}

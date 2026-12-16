@@ -2,4 +2,4 @@
 # name: style
 # key: style
 # --
-style($1): $2
+style${1:$(my/yas-scope-paren "(")}$1${1:$(my/yas-scope-paren ")")}: ${2:$$(my/yas-refresh-mirrors)}
