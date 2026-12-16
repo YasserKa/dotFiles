@@ -4614,19 +4614,31 @@ With an active region, apply to every item in the region."
   (" v" my/org-columns-buffer  "column view")
   )
 
+(defun my/present--narrow ()
+  "Narrow to the current heading's own text, excluding sub-headings."
+  (org-back-to-heading t)
+  (let ((beg (point))
+        (end (save-excursion (outline-next-heading) (point))))
+    (narrow-to-region beg end)
+    (org-fold-show-entry)))
+
 (defun my/present-next ()
   (interactive)
   (widen)
-  (org-forward-heading-same-level 1)
-  (org-narrow-to-subtree)
-  (org-show-subtree))
+  (org-back-to-heading t)
+  (let ((pos (point)))
+    (outline-next-heading)
+    (when (eobp) (goto-char pos)))   ; stay on last slide
+  (my/present--narrow))
 
 (defun my/present-prev ()
   (interactive)
   (widen)
-  (org-backward-heading-same-level 1)
-  (org-narrow-to-subtree)
-  (org-show-subtree))
+  (org-back-to-heading t)
+  (let ((pos (point)))
+    (outline-previous-heading)
+    (unless (org-at-heading-p) (goto-char pos)))   ; stay on first slide
+  (my/present--narrow))
 
 (defhydra hydra-present (:color amaranth
                                 :body-pre (progn (setq hydra-is-helpful nil)
