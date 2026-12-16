@@ -2604,6 +2604,9 @@ Delete leftover previews from half-edited links inside the span."
     :after org
     :hook (org-mode . org-table-widget-mode)
     :config
+    (require 'org-table-widget-max-width)
+    (setq my/org-table-widget-max-column-width 80)
+
     (setq org-table-widget-link-beautify-images t)
     (require 'org-table-widget-link-beautify)
     )
