@@ -3,7 +3,8 @@
 # Open document on tablet
 
 DOC_PATH="$1"
-BOOKS_DIR="/home/yasser/Documents/books"
+BOOKS_DIR="$HOME/Documents/library"
+INBOX_DIR="$BOOKS_DIR/inbox"
 PAPERS_DIR="$XDG_CONFIG_HOME/Zotero/storage"
 SYNC_PAPERS_DIR="$HOME/Documents/zotero_papers_mirror"
 MANIFEST="$SYNC_PAPERS_DIR/.zotero-mirror-manifest.json"
@@ -31,7 +32,7 @@ is_inside() {
 
 # If document doesn't exists in syncthing, move it to books/tmp/ & sync it
 [[ "$DOC_PATH" != "$BOOKS_DIR"/* && "$DOC_PATH" != "$PAPERS_DIR"/* && "$DOC_PATH" != "$SYNC_PAPERS_DIR"/* ]] && {
-  mv "$DOC_PATH" "$BOOKS_DIR/tmp/"
+  mv "$DOC_PATH" "$INBOX_DIR"
 
   if [[ "$(uname -n)" == "lenovo-g4" ]]; then
     HOME_API_KEY="$(pass syncthing_g4_api)"
@@ -72,9 +73,9 @@ is_inside() {
 
   wait_for_sync "$LENOVO_Y700_API_KEY" "http://sync.lenovo-y700.com" "wfca6-kjbgn"
 
-  wait_for_sync "$LENOVO_Y700_API_KEY" "http://sync.lenovo-y700.com" "5aamy-4drje" # Books folder
+  wait_for_sync "$LENOVO_Y700_API_KEY" "http://sync.lenovo-y700.com" "ztrxk-xqy5s" # Books folder
 
-  wait_for_sync "$TABLET_API_KEY" "$TABLET_URL" "5aamy-4drje"
+  wait_for_sync "$TABLET_API_KEY" "$TABLET_URL" "ztrxk-xqy5s"
 }
 
 curl -m 1 -X POST http://lenovo-idea:1821/openfile -d "$quoted_file_basename" &
