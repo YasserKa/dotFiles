@@ -52,7 +52,7 @@
     "tooltip-format": "{ifname} via {gwaddr} ",
     "format-linked": "{ifname} (No IP) ",
     "format-disconnected": "Disconnected ⚠",
-    "on-click": "kitty_control 'nethogs -a'"
+    "on-click": "kitty --title floating -e nethogs -a"
   },
   "bluetooth": {
     "format": " {status}",
