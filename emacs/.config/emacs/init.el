@@ -1616,11 +1616,22 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
          ))
 
   ;; Refile {{{
-  (setq org-refile-targets
-        `((nil :maxlevel . 99)
-          (org-agenda-files :maxlevel . 99)
-          (org-buffer-list :maxlevel . 99)
-          (,(concat my/notes-dir "/ideas.org") :maxlevel . 99)))
+(defun my/notes-files ()
+  "Return all org files under `my/notes-dir', recursively."
+  (directory-files-recursively my/notes-dir "\\`[^.#].*\\.org\\'"))
+
+(setq org-refile-use-cache t)
+
+(setq org-refile-targets
+      '((nil :maxlevel . 99)
+        (org-agenda-files :maxlevel . 99)
+        (org-buffer-list :maxlevel . 99)
+        (my/notes-files :maxlevel . 99)))
+
+;; Improves the refiling speed
+(with-eval-after-load 'org-refile
+  (require 'my-refile))
+
 
   ;; Save buffers after refiling
   (advice-add 'org-refile :after
@@ -4728,7 +4739,7 @@ With an active region, apply to every item in the region."
   (" t" (org-refile nil nil (list nil (concat my/notes-dir "/tasks.org"))) "to tasks.org")
   (" i" (my/org-refile-to-file nil (concat my/notes-dir "/ideas.org")) "to ideas.org")
   (" p" (my/org-refile-to-file nil (concat my/notes-dir "/projects.org")) "to projects.org")
-  (" a" my/org-refile-with-preview "to agenda/buffers")
+  (" a" my/org-refile-with-preview "to all files")
   (" T" org-ql-refile "Using text" :column "refile using")
   (" v" avy-org-refile-as-child "Using visible headline")
   (" l" my/org-refile-to-last "To last headline")
