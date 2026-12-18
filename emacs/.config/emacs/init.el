@@ -243,6 +243,19 @@
   :config
   (evil-mode 1)
 
+  ;; In graphical frames, make C-i a key of its own instead of TAB, and use
+  ;; it to jump forward. Terminals can't tell C-i from TAB.
+  (defun my/distinguish-C-i (&optional frame)
+    "Make C-i send <C-i> instead of TAB on FRAME, if it is graphical."
+    (with-selected-frame (or frame (selected-frame))
+      (when (display-graphic-p)
+        (define-key input-decode-map [?\C-i] [C-i]))))
+  (my/distinguish-C-i)
+  ;; Frames emacsclient opens from the daemon
+  (add-hook 'after-make-frame-functions #'my/distinguish-C-i)
+  (define-key evil-motion-state-map (kbd "<C-i>") #'evil-jump-forward)
+  (define-key evil-insert-state-map (kbd "<C-i>") (kbd "<tab>"))
+
   ;; Treat _ as part of a word, so C-w removes it
   (modify-syntax-entry ?_ "w" (standard-syntax-table))
 
