@@ -1,76 +1,75 @@
-;;; early-init.el --- description -*- lexical-binding: t; -*-
-;; Disable package.el in favor of straight.el
-; (setq package-enable-at-startup nil)
+;;; early-init.el --- Pre-GUI, pre-package startup settings -*- lexical-binding: t; -*-
 
-;; Speed up startup time {{{
-;; Temporarily raise garbage collection limit for initialization
-;; Effectively no GC while loading init
-(setq gc-cons-threshold most-positive-fixnum
-      gc-cons-percentage 0.6)
+;;; Package manager {{{
+;; Elpaca (like straight) replaces package.el, so keep it from activating.
+(setq package-enable-at-startup nil)
 
-(add-hook 'emacs-startup-hook
-          (lambda ()
-            ;; Steady state: big enough for LSP JSON bursts,
-            ;; small enough that each GC pause stays short
-            (setq gc-cons-threshold (* 64 1024 1024)   ; 64 MB
-                  gc-cons-percentage 0.1)))
-
-;; Optional: collect while you're idle instead of mid-typing
-(run-with-idle-timer 5 t #'garbage-collect)
-
-(setq use-package-compute-statistics t)
-
-;; Speed up Inhibit file handlers during startup
-(defvar my/file-name-handler-alist file-name-handler-alist)
-(setq file-name-handler-alist nil)
-(add-hook 'emacs-startup-hook (lambda () (setq file-name-handler-alist my/file-name-handler-alist)))
-
-;; Performance Tweaks from https://emacsredux.com/blog/2026/04/07/stealing-from-the-best-emacs-configs/
-;; Disable Bidirectional Text Scanning
-(setq-default bidi-display-reordering 'left-to-right
-              bidi-paragraph-direction 'left-to-right)
-(setq bidi-inhibit-bpa t)
-;; Skip Fontification During Input
-(setq redisplay-skip-fontification-on-input t)
-;; Increase Process Output Buffer for LSP
-(setq read-process-output-max (* 4 1024 1024)) ; 4MB
-;; Don't render cursors in non-focused windows
-(setq-default cursor-in-non-selected-windows nil)
-(setq highlight-nonselected-windows nil)
+;; Uncomment when profiling, then run M-x use-package-report.
+;; (setq use-package-compute-statistics t)
 ;; }}}
 
+;;; Warnings {{{
+;; Some older packages lack a lexical-binding cookie. Only their authors can fix it.
+(setq warning-inhibit-types '((files missing-lexbind-cookie)))
+;; }}}
 
+;;; Startup speed {{{
+;; Effectively no GC, and no file name handlers, while loading init.
+(defvar my/file-name-handler-alist file-name-handler-alist
+  "Original `file-name-handler-alist', restored after startup.")
+
+(setq gc-cons-threshold most-positive-fixnum
+      gc-cons-percentage 0.6
+      file-name-handler-alist nil)
+
+(defun my/restore-startup-settings ()
+  "Undo the temporary startup settings."
+  ;; Big enough for LSP JSON bursts, small enough to keep GC pauses short.
+  (setq gc-cons-threshold (* 64 1024 1024)
+        gc-cons-percentage 0.1)
+  ;; Merge rather than overwrite, to keep handlers added during init.
+  (setq file-name-handler-alist
+        (delete-dups (append file-name-handler-alist
+                             my/file-name-handler-alist)))
+  ;; Collect while idle instead of mid-typing.
+  (run-with-idle-timer 5 t #'garbage-collect))
+
+(add-hook 'emacs-startup-hook #'my/restore-startup-settings)
+;; }}}
+
+;;; Runtime performance {{{
+;; https://emacsredux.com/blog/2026/04/07/stealing-from-the-best-emacs-configs/
+;; Assume left-to-right text. Remove these two if you edit Arabic, Hebrew, etc.
+(setq-default bidi-paragraph-direction 'left-to-right)
+(setq bidi-inhibit-bpa t)
+
+;; Skip fontification while input is pending.
+(setq redisplay-skip-fontification-on-input t)
+
+;; Don't render cursors in unfocused windows.
+(setq-default cursor-in-non-selected-windows nil)
+
+;; Read LSP output in bigger chunks. 1 MB is the usual Linux pipe limit
+;; (see /proc/sys/fs/pipe-max-size).
+(setq read-process-output-max (* 1024 1024))
+;; }}}
+
+;;; Frames {{{
+;; Turn the bars off before the first frame is drawn, instead of drawing it
+;; and then redrawing it without them. Keeps the modes in sync, too.
+(push '(menu-bar-lines . 0) default-frame-alist)
+(push '(tool-bar-lines . 0) default-frame-alist)
+(push '(vertical-scroll-bars) default-frame-alist)
+(setq menu-bar-mode nil
+      tool-bar-mode nil
+      scroll-bar-mode nil)
+;; Don't resize the frame when fonts or bars change during startup.
+(setq frame-inhibit-implied-resize t)
+;; }}}
+
+;;; Environment {{{
+;; Must be set before lsp-mode is compiled *and* loaded, so it stays here.
 (setenv "LSP_USE_PLISTS" "true")
-(defun lsp-booster--advice-json-parse (old-fn &rest args)
-  "Try to parse bytecode instead of json."
-  (or
-   (when (equal (following-char) ?#)
-     (let ((bytecode (read (current-buffer))))
-       (when (byte-code-function-p bytecode)
-         (funcall bytecode))))
-   (apply old-fn args)))
-(advice-add (if (progn (require 'json)
-                       (fboundp 'json-parse-buffer))
-                'json-parse-buffer
-              'json-read)
-            :around
-            #'lsp-booster--advice-json-parse)
+;; }}}
 
-(defun lsp-booster--advice-final-command (old-fn cmd &optional test?)
-  "Prepend emacs-lsp-booster command to lsp CMD."
-  (let ((orig-result (funcall old-fn cmd test?)))
-    (if (and (not test?)                             ;; for check lsp-server-present?
-             (not (file-remote-p default-directory)) ;; see lsp-resolve-final-command, it would add extra shell wrapper
-             lsp-use-plists
-             (not (functionp 'json-rpc-connection))  ;; native json-rpc
-             (executable-find "emacs-lsp-booster"))
-        (progn
-          (when-let* ((command-from-exec-path (executable-find (car orig-result))))  ;; resolve command from exec-path (in case not found in $PATH)
-            (setcar orig-result command-from-exec-path))
-          (message "Using emacs-lsp-booster for %s!" orig-result)
-          (cons "emacs-lsp-booster" orig-result))
-      orig-result)))
-(advice-add 'lsp-resolve-final-command :around #'lsp-booster--advice-final-command)
-
-;; Prevent package.el from loading (needed by straight)
-(setq package-enable-at-startup nil)
+;;; early-init.el ends here

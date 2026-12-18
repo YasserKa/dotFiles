@@ -132,15 +132,21 @@ update_emacs() {
 		emacsclient --socket-name="$sock" --eval '(progn (save-some-buffers t) (kill-emacs))' 2>/dev/null
 	done
 
-	# 2. Pull, rebuild and update grammars once, in the terminal so prompts are answerable.
-	#    If anything errors, Emacs stays open so you can inspect it.
+	# 2. Pull and rebuild once, in the terminal so prompts are answerable.
+	#    If a package fails, Emacs stays open and shows the log.
 	command emacs -nw --init-directory "$init_dir" --eval "
 	(progn
-	  (straight-pull-all)
-	  (straight-check-all)
-	  (mapc #'treesit-install-language-grammar
-	        (mapcar #'car treesit-language-source-alist))
-	  (kill-emacs))" || return
+	  (elpaca-wait)                         ; finish starting up
+	  ;; The versions that work now, in case the update breaks something
+	  (elpaca-write-lock-file (locate-user-emacs-file \"elpaca-lock.eld\"))
+	  (elpaca-pull-all)
+	  (elpaca-wait)                         ; pulling runs in the background
+	  ;; Compile your own files too. Elpaca only compiles what it installs.
+	  (byte-recompile-directory (locate-user-emacs-file \"lisp\") 0)
+	  (if (alist-get 'failed (elpaca--count-statuses))
+	      (progn (elpaca-log \"#unique | failed\")
+	             (delete-other-windows))
+	    (kill-emacs)))" || return
 
 	# 3. Start the daemons again, one after the other; they load the already-updated build
 	emacs

@@ -36,6 +36,11 @@
 (require 'org-backlinks)
 (require 'org-forwardlinks)
 
+;; Embark is loaded by the time the code using these runs.
+(defvar embark-general-map)
+(defvar embark-keymap-alist)
+(defvar embark-target-finders)
+
 ;;;; Finding the link -------------------------------------------------------
 
 (defvar my/org-embark--last-link nil

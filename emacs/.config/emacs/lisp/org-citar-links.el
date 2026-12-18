@@ -48,6 +48,8 @@
 (require 'citar)
 (require 'org-backlinks)
 
+(declare-function org-roam-node-file "org-roam-node" (node))
+
 ;;;; Customization ----------------------------------------------------------
 
 (defgroup my/org-cl nil

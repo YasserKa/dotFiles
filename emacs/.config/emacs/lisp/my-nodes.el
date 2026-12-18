@@ -145,7 +145,7 @@ are escaped inside a link (\\[ and \\]) are handled the way Org does."
   "Strip stars, TODO keyword, priority and tags from heading LINE.
 Org links are replaced by their descriptions."
   (let* ((s (replace-regexp-in-string
-             "^\\*+[ \t]+\\(?:\\(?:TODO\\|NEXT\\|WAIT\\|DONE\\|CANCELLED\\)[ \t]+\\)?\\(?:\\[#.\\][ \t]+\\)?"
+             "^\\*+[ \t]+\\(?:\\(?:TODO\\|NEXT\\|BLOCKED\\|DONE\\|CANCELED\\)[ \t]+\\)?\\(?:\\[#.\\][ \t]+\\)?"
              "" line))
          (s (replace-regexp-in-string
              "[ \t]+:[[:alnum:]_@#%:]+:[ \t]*$" "" s)))
@@ -461,8 +461,8 @@ window goes back to what it showed before."
                         (save-excursion
                           (goto-char pos)
                           (when (derived-mode-p 'org-mode)
-                            (org-show-context)
-                            (org-show-entry))))
+                            (org-fold-show-context)
+                            (org-fold-show-entry))))
                       (set-window-buffer win buf)
                       (set-window-point win pos)
                       (set-window-start
@@ -487,8 +487,8 @@ frame is already selected at this point."
     (find-file file)
     (goto-char pos)
     (when (derived-mode-p 'org-mode)
-      (org-show-context)
-      (org-show-entry))))
+      (org-fold-show-context)
+      (org-fold-show-entry))))
 
 ;;; ------------------------------------------------------------
 ;;; Reading a node
@@ -552,7 +552,8 @@ pick the text from the title and the node's aliases."
       (insert (org-link-make-string (concat "id:" id) text)))))
 
 (defun my/node--current-aliases ()
-  "Return the aliases of the heading at point, or of the file before the first heading."
+  "Return the aliases of the heading at point.
+Before the first heading, return the aliases of the file."
   (let ((current (org-entry-get nil my/node-alias-property)))
     (when current (my/node--parse-aliases current))))
 

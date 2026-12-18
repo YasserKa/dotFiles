@@ -1,362 +1,1165 @@
-;; -*- lexical-binding: t; -*-
-;; {{{ Package/Lisp management
+;;; init.el --- Personal configuration -*- lexical-binding: t; -*-
 
-(defvar bootstrap-version)
-(let ((bootstrap-file
-       (expand-file-name
-        "straight/repos/straight.el/bootstrap.el"
-        (or (bound-and-true-p straight-base-dir)
-            user-emacs-directory)))
-      (bootstrap-version 7))
-  (unless (file-exists-p bootstrap-file)
-    (with-current-buffer
-        (url-retrieve-synchronously
-         "https://raw.githubusercontent.com/radian-software/straight.el/develop/install.el"
-         'silent 'inhibit-cookies)
-      (goto-char (point-max))
-      (eval-print-last-sexp)))
-  (setq straight-check-for-modifications '(find-when-checking
-                                           check-on-save)
-        straight-vc-git-default-clone-depth 2)
-  (load bootstrap-file nil 'nomessage))
+;;; Bootstrap {{{
+;; Never load a stale .elc over a newer .el
+(setq load-prefer-newer t)
 
-(setq straight-use-package-by-default t)
-(straight-use-package 'use-package)
+;; List every use-package block in M-x imenu. Must be set before use-package loads.
+(setq use-package-enable-imenu-support t)
 
-;; PACKAGE.el
-;; Initialize package sources
-;; (setq package-archives '(("melpa" . "https://melpa.org/packages/")
-;;                          ("nognu" . "https://elpa.nongnu.org/nongnu/")
-;;                          ("elpa" . "https://elpa.gnu.org/packages/")))
-;; Ensure that all packages are installed
-;; (require 'use-package-ensure)
-;; (setq use-package-always-ensure t)
+;;;; Elpaca installer (copied verbatim from its README) {{{
+(defvar elpaca-installer-version 0.12)
+(defvar elpaca-directory (expand-file-name "elpaca/" user-emacs-directory))
+(defvar elpaca-builds-directory (expand-file-name "builds/" elpaca-directory))
+(defvar elpaca-sources-directory (expand-file-name "sources/" elpaca-directory))
+(defvar elpaca-order '(elpaca :repo "https://github.com/progfolio/elpaca.git"
+                              :ref nil :depth 1 :inherit ignore
+                              :files (:defaults "elpaca-test.el" (:exclude "extensions"))
+                              :build (:not elpaca-activate)))
+(let* ((repo  (expand-file-name "elpaca/" elpaca-sources-directory))
+       (build (expand-file-name "elpaca/" elpaca-builds-directory))
+       (order (cdr elpaca-order))
+       (default-directory repo))
+  (add-to-list 'load-path (if (file-exists-p build) build repo))
+  (unless (file-exists-p repo)
+    (make-directory repo t)
+    (when (<= emacs-major-version 28) (require 'subr-x))
+    (condition-case-unless-debug err
+        (if-let* ((buffer (pop-to-buffer-same-window "*elpaca-bootstrap*"))
+                  ((zerop (apply #'call-process `("git" nil ,buffer t "clone"
+                                                  ,@(when-let* ((depth (plist-get order :depth)))
+                                                      (list (format "--depth=%d" depth) "--no-single-branch"))
+                                                  ,(plist-get order :repo) ,repo))))
+                  ((zerop (call-process "git" nil buffer t "checkout"
+                                        (or (plist-get order :ref) "--"))))
+                  (emacs (concat invocation-directory invocation-name))
+                  ((zerop (call-process emacs nil buffer nil "-Q" "-L" "." "--batch"
+                                        "--eval" "(byte-recompile-directory \".\" 0 'force)")))
+                  ((require 'elpaca))
+                  ((elpaca-generate-autoloads "elpaca" repo)))
+            (progn (message "%s" (buffer-string)) (kill-buffer buffer))
+          (error "%s" (with-current-buffer buffer (buffer-string))))
+      ((error) (warn "%s" err) (delete-directory repo 'recursive))))
+  (unless (require 'elpaca-autoloads nil t)
+    (require 'elpaca)
+    (elpaca-generate-autoloads "elpaca" repo)
+    (let ((load-source-file-function nil)) (load "./elpaca-autoloads"))))
+(add-hook 'after-init-hook #'elpaca-process-queues)
+(elpaca `(,@elpaca-order))
+;; }}}
 
-;; Used to update the package from upgrade_system bash function
-(use-package auto-package-update
+(elpaca elpaca-use-package
+  (elpaca-use-package-mode))
+(setq use-package-always-ensure t)      ; built-in and local packages need :ensure nil
+
+;; Own libraries: my-nodes, my-refile, org-backlinks, ...
+(add-to-list 'load-path (locate-user-emacs-file "lisp"))
+;; }}}
+
+;;; Core {{{
+;;;; Paths {{{
+(defconst my/notes-dir
+  (file-name-as-directory (or (getenv "NOTES_ORG_HOME") (expand-file-name "~/notes")))
+  "Notes directory, with a trailing slash.")
+(defconst my/papers-notes-dir (expand-file-name "references" my/notes-dir)
+  "Papers notes directory.")
+;; A daemon started outside a login shell (systemd, say) may not have
+;; XDG_CONFIG_HOME, so fall back to its default.
+(defconst my/config-dir
+  (file-name-as-directory (or (getenv "XDG_CONFIG_HOME") (expand-file-name "~/.config")))
+  "XDG config directory, with a trailing slash.")
+(defconst my/zotero-dir (expand-file-name "Zotero" my/config-dir)
+  "Zotero's directory, with the Better BibTeX export and the CSL styles.")
+(defconst my/bibliography (expand-file-name "better-bibtex/my_library.bib" my/zotero-dir)
+  "The bibliography Better BibTeX keeps up to date.")
+;; }}}
+
+;;;; Files and backups {{{
+;; :wait, because it decides where the packages below keep their files.
+(use-package no-littering
+  :ensure (:wait t)
+  :demand t
   :config
-  ;; Delete the old version on updates.
-  (setq auto-package-update-delete-old-versions t))
+  (no-littering-theme-backups)          ; undo, backup and auto-save files
+  ;; Keep Customize's output out of this file. Deliberately never loaded.
+  (setq custom-file (no-littering-expand-etc-file-name "custom.el"))
+  ;; One history file per named daemon, so they don't fight over it.
+  (when (stringp (daemonp))
+    (setq savehist-file
+          (no-littering-expand-var-file-name (format "savehist_%s.el" (daemonp))))))
 
-(add-to-list 'load-path (concat user-emacs-directory "/lisp"))
-(require 'functions)
-;; }}}
-;; Defining variables {{{
-(defconst my/notes-dir (concat (getenv "NOTES_ORG_HOME") "/") "Notes directory")
-(defconst my/papers-notes-dir (concat my/notes-dir "references") "Papers notes directory")
-;; }}}
-;; Better defaults {{{
-;; Use y/n for yes/no prompts
-(fset 'yes-or-no-p 'y-or-n-p)
-(setopt use-short-answers t)
-;; Exit emacs without getting a prompt to kill processes
-(setq confirm-kill-processes nil)
-;; Ediff mode
-(setq ediff-split-window-function 'split-window-horizontally
-      ediff-window-setup-function 'ediff-setup-windows-plain)
-(add-hook 'ediff-mode-hook (lambda () (golden-ratio-mode 0)))
-;; Load the newest version of a file
-(setq  load-prefer-newer t)
-;; Revert buffer when the file changes on disk
-(auto-revert-mode 1)
-;; Place point where it was lastly placed when visiting a file
-;; https://www.emacswiki.org/emacs/SavePlace
-(save-place-mode 1)
-;; Use /path1/file /path2/file instead of file file<2> for buffer names of files for same name
-(setq uniquify-buffer-name-style 'forward)
-(setq inhibit-startup-message t      ;; No startup message
-      server-client-instructions nil ;; Suppress "When done with this frame, type C-x 5 0" message when using emacsclient
-      )
-;; Better help
-(use-package helpful)
+(use-package emacs
+  :ensure nil
+  :custom
+  (backup-by-copying t)                 ; don't break hard links
+  (version-control t)                   ; numbered backups
+  (delete-old-versions t)
+  (kept-new-versions 20)
+  (kept-old-versions 5))
 
-;; Remove UI
-(dolist (mode
-         '(scroll-bar-mode        ; Disable visible scrollbar
-           tool-bar-mode          ; Disable the toolbar
-           tooltip-mode           ; Disable tooltips
-           menu-bar-mode          ; Disable the menu bar
-           set-fringe-mode))      ; Remove the extra finges at the left
-  (funcall mode 0))
+(use-package autorevert
+  :ensure nil
+  :config (global-auto-revert-mode 1))
 
-;; Persist history over Emacs restarts.
+(use-package saveplace
+  :ensure nil
+  :config (save-place-mode 1))
+
 (use-package savehist
   :ensure nil
-  :hook (after-init . savehist-mode)
-  :config
-  (setq history-length 1000)
-  (setq history-delete-duplicates t)
-  )
-
-;; Backups
-(setq backup-by-copying t    ; Don't delink hard links
-      version-control t      ; Use version numbers on backups
-      delete-old-versions t  ; Automatically delete excess backups
-      kept-new-versions 20   ; how many of the newest versions to keep
-      kept-old-versions 5    ; and how many of the old
-      )
-
-(use-package no-littering
   :custom
-  (auto-save-file-name-transforms `((".*" ,(no-littering-expand-var-file-name "auto-save/") t)))
-  (custom-file (no-littering-expand-etc-file-name "custom.el") "Place Emacs generated variables somewhere else, and don't load them")
-  :config
-  ;; Setup undo, backup, and auto-save files
-  (no-littering-theme-backups)
+  (history-length 1000)
+  (history-delete-duplicates t)
+  :config (savehist-mode 1))
+;; }}}
 
-  ;; Create a savehistory file for each daemon, so they don't complain about stealing it from each other
-  (when (daemonp) (setq savehist-file (concat user-emacs-directory "var/savehist_" (daemonp) ".el")))
-  )
+;;;; Behaviour {{{
+(use-package emacs
+  :ensure nil
+  :custom
+  (use-short-answers t)                 ; y/n instead of yes/no
+  (confirm-kill-processes nil)
+  (inhibit-startup-screen t)
+  (server-client-instructions nil)      ; no "type C-x 5 0" message in emacsclient
+  :bind ("C-x C-b" . ibuffer))
 
-;; Bindings
-(global-set-key (kbd "C-x C-b") 'ibuffer)
+;; In a daemon, don't collect garbage in the middle of a command (agenda, ...)
+(defun my/command-with-high-gc (orig-fn &rest args)
+  "Call ORIG-FN with ARGS without garbage collection."
+  (let ((gc-cons-threshold most-positive-fixnum)
+        (gc-cons-percentage 0.6))
+    (apply orig-fn args)))
 
+(when (daemonp)
+  (advice-add 'command-execute :around #'my/command-with-high-gc))
+
+(use-package uniquify
+  :ensure nil
+  :custom (uniquify-buffer-name-style 'forward)) ; dir/file instead of file<2>
+
+(use-package ediff
+  :ensure nil
+  :defer t
+  :custom
+  (ediff-split-window-function #'split-window-horizontally)
+  (ediff-window-setup-function #'ediff-setup-windows-plain))
+
+;; https://zck.org/deleting-files-in-emacs
+(defun my/delete-visited-file (buffer-name)
+  "Delete the file visited by the buffer named BUFFER-NAME."
+  (interactive "bDelete file visited by buffer ")
+  (let* ((buffer (get-buffer buffer-name))
+         (filename (buffer-file-name buffer)))
+    (when buffer
+      (when (and filename (file-exists-p filename))
+        (delete-file filename))
+      (kill-buffer buffer))))
+
+(defun my/scratch-buffer-other ()
+  "Open the scratch buffer in another window."
+  (interactive)
+  (split-window-vertically)
+  (other-window 1)
+  (scratch-buffer))
+
+(use-package helpful
+  :defer t)
+
+;; Open some file types in external programs
 (use-package openwith
   :config
   (setq openwith-associations
-        (list
-         (list (openwith-make-extension-regexp
-                '("mpg" "mpeg" "mp3" "mp4"
-                  "avi" "wmv" "wav" "mov" "flv"
-                  "ogm" "ogg" "mkv")) "mpv" '(file))
-         (list (openwith-make-extension-regexp
-                '("pdf" "epub" "djvu")) "okular" '(file))
-         (list (openwith-make-extension-regexp
-                '("markdown")) (getenv "EDITOR_GUI") '(file))
-         ))
-  (openwith-mode t))
+        `((,(openwith-make-extension-regexp
+             '("mpg" "mpeg" "mp3" "mp4" "avi" "wmv" "wav" "mov" "flv" "ogm" "ogg" "mkv"))
+           "mpv" (file))
+          (,(openwith-make-extension-regexp '("pdf" "epub" "djvu"))
+           "okular" (file))
+          (,(openwith-make-extension-regexp '("markdown"))
+           ,(getenv "EDITOR_GUI") (file))))
+  (openwith-mode 1))
 ;; }}}
-;; Appearance {{{
+;; }}}
 
-;; Emacs, recenter the screen after reaching the edge,
-;; disable that by making it move with the screen with n lines
-(setq scroll-margin 5)
-(setq scroll-conservatively 5)
+;;; Needed by everything else {{{
+;; :wait installs and loads these before reading on, so the blocks below can
+;; rely on them. Keep them first: a package that fails to download before a
+;; :wait makes Emacs hang at startup (C-g continues).
 
-;; Prioritize vertical on horizontal split
-(setq split-width-threshold 80)
+;; Macros for the menus
+(use-package hydra
+  :ensure (:wait t)
+  :demand t)
 
-;; Enable line numbers for some modes
-(dolist (mode '(text-mode-hook
-                prog-mode-hook
-                conf-mode-hook))
-  (add-hook mode (lambda ()
-                   (display-line-numbers-mode)
-                   (setq display-line-numbers 'relative))))
+;; The development version of Org, before anything loads the built-in one
+(use-package org
+  :ensure (:wait t)
+  :defer t
+  :init
+  ;; Opening an Org file in Org 10 loads org-mode.el but not org.el, so
+  ;; `:after org' and `:config' of the blocks below would never run.
+  (with-eval-after-load 'org-mode (require 'org)))
 
-;; Show column number
-(column-number-mode 1)
-;; Treat each long line as multiple screen lines
-(global-visual-line-mode 1)
+(use-package evil
+  :ensure (:wait t)
+  :demand t
+  :custom
+  (evil-want-keybinding nil)            ; needed by evil-collection
+  (evil-want-Y-yank-to-eol t)
+  (evil-want-C-u-scroll t)
+  (evil-want-C-u-delete t)
+  (evil-split-window-below t)
+  (evil-vsplit-window-right t)
+  (evil-undo-system 'undo-redo)
+  (evil-want-empty-ex-last-command nil) ; don't show the previous command at the prompt
+  (evil-kill-on-visual-paste t)         ; yank the replaced text after pasting
+  (evil-shift-width 2)
+  ;; The default, isearch, also finds hidden text in Org.
+  ;; https://github.com/emacs-evil/evil/issues/1630
+  (evil-search-module 'isearch)
+  :preface
+  (defun my/evil-shift-right-visual (&optional count)
+    "Shift the visual selection right and keep it selected."
+    (interactive "p")
+    (evil-shift-right evil-visual-beginning evil-visual-end count)
+    (evil-normal-state)
+    (evil-visual-restore))
 
-;; Line wrapping
-(setq-default fill-column 100)
-;; Highlight current line
-(global-hl-line-mode 1)
+  (defun my/evil-shift-left-visual (&optional count)
+    "Shift the visual selection left and keep it selected."
+    (interactive "p")
+    (evil-shift-left evil-visual-beginning evil-visual-end count)
+    (evil-normal-state)
+    (evil-visual-restore))
 
-(use-package modus-themes
+  (defun my/text-scale-reset ()
+    "Reset the text size of this buffer."
+    (interactive)
+    (let ((inhibit-message t)) (text-scale-adjust 0)))
+
+  (defun my/evil-delete-to-next-word ()
+    "Delete from point to the start of the next word."
+    (interactive)
+    (evil-delete (point) (nth 1 (evil-a-word))))
   :config
+  (evil-mode 1)
+
+  ;; Treat _ as part of a word, so C-w removes it
+  (modify-syntax-entry ?_ "w" (standard-syntax-table))
+
+  ;; J, but leave the cursor where it is
+  (evil-define-operator my/evil-join-keep-point (beg end)
+    "Like `evil-join', but leave the cursor where it is."
+    :motion evil-line
+    :move-point nil
+    (save-excursion (evil-join beg end)))
+
+  ;; Text objects between $...$ and ~...~
+  (evil-define-text-object my/evil-inner-dollar (count &optional beg end type)
+    (evil-select-paren "\\$" "\\$" beg end type count nil))
+  (evil-define-text-object my/evil-a-dollar (count &optional beg end type)
+    (evil-select-paren "\\$" "\\$" beg end type count t))
+  (evil-define-text-object my/evil-inner-tilde (count &optional beg end type)
+    (evil-select-paren "~" "~" beg end type count nil))
+  (evil-define-text-object my/evil-a-tilde (count &optional beg end type)
+    (evil-select-paren "~" "~" beg end type count t))
+  (define-key evil-inner-text-objects-map "$" #'my/evil-inner-dollar)
+  (define-key evil-outer-text-objects-map "$" #'my/evil-a-dollar)
+  (define-key evil-inner-text-objects-map "~" #'my/evil-inner-tilde)
+  (define-key evil-outer-text-objects-map "~" #'my/evil-a-tilde)
+
+  ;; C-h deletes backward, C-? is help
+  (evil-define-key '(normal insert) 'global (kbd "C-?") 'help-command)
+  (evil-define-key 'insert 'key-translation-map [?\C-h] [?\C-?])
+  (define-key key-translation-map (kbd "C-<escape>") (kbd "ESC"))
+
+  (evil-define-key nil 'global
+    (kbd "<escape>") #'keyboard-escape-quit
+    (kbd "C-+") #'text-scale-increase
+    (kbd "C--") #'text-scale-decrease
+    (kbd "C-=") #'my/text-scale-reset)
+
+  (evil-define-key 'normal 'global
+    (kbd "0")  #'evil-beginning-of-line
+    (kbd "j")  #'evil-next-visual-line
+    (kbd "k")  #'evil-previous-visual-line
+    (kbd "g0") #'evil-beginning-of-visual-line)
+
+  (evil-define-key '(normal visual) 'global (kbd "J") #'my/evil-join-keep-point)
+  (evil-define-key 'visual 'global
+    (kbd ">") #'my/evil-shift-right-visual
+    (kbd "<") #'my/evil-shift-left-visual)
+
+  ;; Readline-style keys in insert state
+  (evil-define-key 'insert 'global
+    (kbd "C-a") #'mwim-beginning        ; cycles line start, first non-blank, comment
+    (kbd "C-e") #'mwim-end
+    (kbd "M-a") #'back-to-indentation
+    (kbd "C-b") #'backward-char
+    (kbd "C-f") #'forward-char
+    (kbd "M-b") #'backward-word
+    (kbd "M-f") #'forward-word
+    (kbd "M-B") #'backward-sexp
+    (kbd "M-F") #'forward-sexp
+    (kbd "C-k") #'evil-delete-line
+    (kbd "C-d") #'delete-char
+    (kbd "M-d") #'my/evil-delete-to-next-word
+    (kbd "M-w") #'backward-kill-sexp
+    (kbd "M-D") #'kill-sexp
+    (kbd "C-S-v") #'evil-paste-after))  ; used by insert_link
+
+(use-package evil-collection
+  :ensure (:wait t)
+  :demand t
+  :custom (evil-collection-setup-minibuffer t)
+  :preface
+  (defun my/unimpaired-paste (above)
+    "Paste on a new line below, or ABOVE, keeping the indentation.
+On an Org list item, paste as a new item."
+    (if (and (derived-mode-p 'org-mode) (org-at-item-p))
+        (progn
+          (if above (org-beginning-of-item) (end-of-line))
+          (org-insert-item)
+          (insert (string-trim-right (current-kill 0))))
+      (let ((indent (current-indentation))
+            (column (current-column))
+            ;; Drop a trailing empty line
+            (text (replace-regexp-in-string "\n\\s-*\\'" "" (current-kill 0 t))))
+        (if above (evil-insert-newline-above) (evil-insert-newline-below))
+        (indent-to indent)
+        (insert text)
+        (move-to-column column))))
+
+  (defun my/unimpaired-paste-below () (interactive) (my/unimpaired-paste nil))
+  (defun my/unimpaired-paste-above () (interactive) (my/unimpaired-paste t))
+  :config
+  (evil-collection-init)
+
+  (evil-collection-define-key 'normal 'evil-collection-unimpaired-mode-map
+    (kbd "]p") #'my/unimpaired-paste-below
+    (kbd "[p") #'my/unimpaired-paste-above)
+
+  ;; Swap ; and :  (evil-collection-swap-key breaks the minibuffer)
+  (evil-collection-translate-key nil 'evil-motion-state-map
+    ";" ":"
+    ":" ";")
+
+  ;; Toggles: yob background, yow line wrapping, yos spell checking
+  (evil-collection-define-operator-key 'yank 'global-map
+    "ob" #'my/toggle-theme
+    "ow" #'visual-line-mode
+    "os" #'flyspell-mode)
+
+  (dolist (map '(minibuffer-local-map
+                 minibuffer-local-ns-map
+                 minibuffer-local-completion-map
+                 minibuffer-local-must-match-map
+                 minibuffer-local-isearch-map
+                 evil-ex-completion-map))
+    (evil-collection-define-key 'insert map
+      (kbd "<escape>") #'abort-recursive-edit
+      (kbd "C-p") #'previous-line-or-history-element
+      (kbd "C-n") #'next-line-or-history-element
+      (kbd "C-.") #'embark-act)))
+;; }}}
+
+;;; Evil extras {{{
+;; Beam cursor in insert state in the terminal
+(use-package evil-terminal-cursor-changer
+  :if (not (display-graphic-p))
+  :config (evil-terminal-cursor-changer-activate))
+
+(use-package mwim
+  :defer t)
+
+(use-package evil-commentary
+  :config (evil-commentary-mode 1))
+
+(use-package evil-surround
+  :config (global-evil-surround-mode 1))
+
+;; % jumps between matching tags
+(use-package evil-matchit
+  :config (global-evil-matchit-mode 1))
+
+;; Align, e.g. gaip=
+(use-package evil-lion
+  :custom
+  (evil-lion-left-align-key (kbd "g a"))
+  (evil-lion-right-align-key (kbd "g A"))
+  :config (evil-lion-mode 1))
+
+(use-package evil-numbers
+  :config
+  (evil-define-key '(normal visual) 'global (kbd "C-a") #'evil-numbers/inc-at-pt))
+
+(use-package expand-region
+  :config
+  (evil-define-key '(normal visual) 'global
+    (kbd "+") #'er/expand-region
+    (kbd "_") #'er/contract-region))
+
+;; Fold between the triple-brace markers
+(use-package evil-vimish-fold
+  :hook (prog-mode . evil-vimish-fold-mode))
+
+;; Undo tree. h/l and j/k move, m marks, d diffs, RET accepts, q goes back.
+(use-package vundo
+  :defer t
+  :custom (vundo-compact-display t)
+  :config
+  ;; evil-collection binds the rest, but j and k are remapped above
+  (evil-define-key 'normal vundo-mode-map
+    (kbd "j") #'vundo-next
+    (kbd "k") #'vundo-previous))
+
+;; Keep undo history between sessions
+(use-package undo-fu-session
+  :config (undo-fu-session-global-mode 1))
+;; }}}
+
+;;; UI {{{
+;;;; Frames and windows {{{
+(use-package emacs
+  :ensure nil
+  :custom
+  (scroll-margin 5)                     ; scroll before reaching the edge,
+  (scroll-conservatively 5)             ; a few lines at a time
+  (split-width-threshold 80)
+  (split-window-preferred-direction 'horizontal) ; side by side (Emacs 31)
+  :config
+  ;; The bars are turned off in early-init.el, before the first frame.
+  (tooltip-mode 0)
+  (when (fboundp 'set-fringe-mode) (set-fringe-mode 0)))
+
+(use-package windresize
+  :custom (windresize-increment 5)
+  :config
+  (evil-define-key 'normal 'global
+    (kbd "C-S-h") #'windresize-left
+    (kbd "C-S-j") #'windresize-down
+    (kbd "C-S-k") #'windresize-up
+    (kbd "C-S-l") #'windresize-right))
+
+;; Enlarge the focused window. C-w m toggles.
+(use-package golden-ratio
+  :demand t
+  :preface
+  (defun my/golden-ratio-sync-evil ()
+    "Make evil's window commands resize only while `golden-ratio-mode' is on."
+    (dolist (cmd '(evil-window-down evil-window-up evil-window-right evil-window-left))
+      (if golden-ratio-mode
+          (advice-add cmd :after #'golden-ratio)
+        (advice-remove cmd #'golden-ratio)))
+    (unless golden-ratio-mode (balance-windows)))
+  (defun my/golden-ratio-off () (golden-ratio-mode 0))
+  :hook (ediff-mode . my/golden-ratio-off)
+  :config
+  (add-hook 'golden-ratio-mode-hook #'my/golden-ratio-sync-evil) ; before enabling it
+  (golden-ratio-mode 1)
+  (evil-collection-define-key 'normal 'global-map (kbd "C-w m") #'golden-ratio-mode))
+;; }}}
+
+;;;; Fonts and theme {{{
+(defvar my/default-font "Firacode Nerd Font")
+
+(use-package faces
+  :ensure nil
+  :config
+  (set-face-attribute 'default nil :family my/default-font :height 120)
+  ;; Fallback for italics
+  (set-face-attribute 'italic nil :family "DejaVu Sans Mono" :height 120 :slant 'italic))
+
+;; Built in, so the theme is there before any package is loaded
+(use-package modus-themes
+  :ensure nil
+  :no-require t
+  :preface
+  (defun my/toggle-theme ()
+    "Switch between the light and the dark theme."
+    (interactive)
+    (load-theme (if (eq (car custom-enabled-themes) 'modus-operandi-tinted)
+                    'modus-vivendi-tinted
+                  'modus-operandi-tinted)
+                :no-confirm))
+  :init
   (setq modus-themes-bold-constructs t
         modus-themes-italic-constructs t
+        ;; The Modus in Emacs 31 makes the focused candidate bold by default.
+        modus-themes-completions '((selection . (regular)))
         modus-themes-common-palette-overrides
-        ;; Changing code & verbatim emphasis
         '((fg-prose-code magenta-warmer)
           (bg-prose-code bg-dim)
           (fg-prose-verbatim green-cooler)
           (bg-prose-verbatim bg-dim)))
+  (load-theme 'modus-operandi-tinted :no-confirm))
 
-  (load-theme 'modus-operandi-tinted :no-confirm)
-  )
+;; If icons are missing, run M-x nerd-icons-install-fonts once
+(use-package nerd-icons
+  :config
+  (add-to-list 'nerd-icons-url-alist    ; hypothes.is links
+               '("^\\(https?://\\)?\\(www\\.\\)?hyp\\.is" nerd-icons-mdicon "nf-md-alpha_h_box")))
+;; }}}
 
-
-
-(setq my/default-font "Firacode Nerd Font")
-(set-face-attribute 'default nil :family my/default-font :height 120)
-;; fallback font for italics
-(set-face-attribute 'italic nil :family "DejaVu Sans Mono" :height 120 :slant 'italic)
-
+;;;; Mode line {{{
 (use-package doom-modeline
   :custom
-  (doom-modeline-buffer-file-name-style 'relative-from-project "Show full path")
-  (doom-modeline-buffer-encoding 'nondefault "Only show file encoding if it's non-UTF-8")
-  (doom-modeline-modal-icon t) ;; Use icon instead of word for evil state
-  :hook (after-init . doom-modeline-mode))
-;; Minor mode to show total matches during search in modeline
-(use-package anzu :after isearch-mode)
-(use-package evil-anzu :after evil :config (global-anzu-mode +1))
-
-;; Balance balance window margins
-(use-package olivetti
-  :disabled)
-
-;; Icons for doom-modeline
-(use-package nerd-icons
-  :disabled
+  (doom-modeline-buffer-file-name-style 'relative-from-project)
+  (doom-modeline-buffer-encoding 'nondefault) ; only show it if it's not UTF-8
+  (doom-modeline-modal-icon t)
   :config
-  ;; Add a glyph for hypothesis links
-  (add-to-list 'nerd-icons-url-alist '("^\\(https?://\\)?\\(www\\.\\)?hyp\\.is" nerd-icons-mdicon "nf-md-alpha_h_box"))
-  (unless (package-installed-p 'nerd-icons)
-    (nerd-icons-install-fonts))
-  )
+  (column-number-mode 1)
+  (doom-modeline-mode 1))
 
-;; Insert text content using links
-(use-package org-transclusion
-  :after org
-  :custom (org-transclusion-exclude-elements '(property-drawer planning))
-  :config
-  ;; This package breaks indentation on yanked text
-  ;; Enable it only for files that has #+transclude:
-  (defun my/maybe-enable-org-transclusion ()
-    (when (save-excursion
-            (goto-char (point-min))
-            (re-search-forward "^#\\+transclude:" nil t))
-      (org-transclusion-mode 1)))
-  (add-to-list 'org-transclusion-extensions 'org-transclusion-indent-mode)
-  (require 'org-transclusion-indent-mode)
-  (org-transclusion-indent-mode) ;; Support org-indent-mode
-  (add-hook 'org-mode-hook #'my/maybe-enable-org-transclusion)
+;; Show the number of search matches
+(use-package evil-anzu
+  :config (global-anzu-mode 1))
+;; }}}
 
-  (defvar-local my/org-transclusion--return nil
-    "Marker in the synthesis buffer to refresh after editing the source.")
+;;;; Buffer contents {{{
+(use-package display-line-numbers
+  :ensure nil
+  :custom (display-line-numbers-type 'relative)
+  :hook ((text-mode prog-mode conf-mode) . display-line-numbers-mode))
 
-  (defun my/org-transclusion--refresh ()
-    (when-let* ((m my/org-transclusion--return)
-                (buf (marker-buffer m)))
-      (with-current-buffer buf
-        (save-excursion
-          (goto-char m)
-          (when (get-char-property (point) 'org-transclusion-type)
-            (org-transclusion-refresh))))))
+(use-package hl-line
+  :ensure nil
+  :config (global-hl-line-mode 1))
 
-  (defun my/org-transclusion-edit-source ()
-    "Edit the whole source of the transclusion at point.
-Opens the source region in a narrowed indirect buffer; the
-transclusion is refreshed on save or when the buffer is closed."
-    (interactive)
-    (let* ((src-ov (or (get-text-property (point) 'org-transclusion-pair)
-                       (user-error "Not in a transclusion")))
-           (src-buf (overlay-buffer src-ov))
-           (beg (overlay-start src-ov))
-           (end (overlay-end src-ov))
-           (ret (point-marker))
-           (edit-buf (make-indirect-buffer
-                      src-buf
-                      (generate-new-buffer-name
-                       (format "*edit %s*" (buffer-name src-buf)))
-                      t)))
-      (with-current-buffer edit-buf
-        (narrow-to-region beg end)
-        (goto-char beg)
-        (setq my/org-transclusion--return ret)
-        (add-hook 'after-save-hook #'my/org-transclusion--refresh nil t)
-        (add-hook 'kill-buffer-hook #'my/org-transclusion--refresh nil t)
-        (local-set-key (kbd "C-c C-c") #'my/org-transclusion-edit-finish)
-        )
-      (pop-to-buffer edit-buf)))
-
-  (defun my/org-transclusion-edit-finish ()
-    "Save the source and close the edit buffer."
-    (interactive)
-    (save-buffer)
-    (kill-buffer-and-window))
-
-  (with-eval-after-load 'org-transclusion
-    (keymap-set org-transclusion-map "E" #'my/org-transclusion-edit-source))
-
-  ;; Fix: yanked text isn't indented by org-indent-mode until you type.
-  ;;
-  ;; When org-transclusion-mode turns on, it adds `line-prefix' and
-  ;; `wrap-prefix' to the buffer-local `yank-excluded-properties'.  Those
-  ;; are the properties org-indent-mode uses to draw indentation.  So on
-  ;; every yank:
-  ;;   1. the text is inserted,
-  ;;   2. org-indent's after-change hook adds line-prefix/wrap-prefix,
-  ;;   3. `insert-for-yank' then strips them again as "excluded" properties,
-  ;; and the indentation only reappears when the next edit triggers
-  ;; org-indent's refresh.
-  ;;
-  ;; This hook removes those two properties from the excluded list, so
-  ;; org-indent's prefixes survive the yank.  org-transclusion's own
-  ;; properties (org-transclusion-*) stay excluded, so copying from a
-  ;; transclusion still won't paste transclusion markers.  Any stale
-  ;; prefixes carried in the copied text are harmless: org-indent
-  ;; recomputes them on insertion.
-  (add-hook 'org-transclusion-mode-hook
-            (defun my/org-transclusion-keep-indent-props ()
-              ;; The mode hook also runs when the mode is turned off, so
-              ;; only act when turning on.  `yank-excluded-properties' can
-              ;; also be t (exclude everything); leave that case alone.
-              (when (and org-transclusion-mode (listp yank-excluded-properties))
-                ;; Buffer-local, so other buffers are unaffected.  The mode
-                ;; hook runs after org-transclusion has added its entries,
-                ;; so they are present to be removed here.
-                (setq-local yank-excluded-properties
-                            (seq-difference yank-excluded-properties
-                                            '(line-prefix wrap-prefix))))))
-  )
-
-(use-package context-notes
-  :straight nil
-  :after org
-  :custom
-  context-notes-rules
-  '(("vd" ("data_format_tools.org"  "Multi-format" "View" "Bindings"))
-    ("file:COMMIT_EDITMSG" ("git.org" "Guidelines"))
-    ("dir:references" ("reading.org" "In papers"))
-    ("jupyter-notebook" ("jupyter_notebook.org"))))
-
-;; Unfolding an item with emojis is slow, this package fixes this problem
-;; (use-package emojify
-;;   :disabled
-;;   :hook (after-init . global-emojify-mode)
-;;   :config)
-
-;; Highlight matching braces
 (use-package paren
   :ensure nil
-  :custom
-  (show-paren-delay 0)
-  :config (show-paren-mode 1)
-  )
+  :custom (show-paren-delay 0)
+  :config (show-paren-mode 1))
 
+(use-package emacs
+  :ensure nil
+  :custom
+  (fill-column 100)
+  (line-spacing 0.05)
+  :config (global-visual-line-mode 1))
 ;; }}}
-;; Editing {{{
-;; Trims spaces from end of line
+;; }}}
+
+;;; Completion {{{
+(use-package corfu
+  :demand t
+  :custom
+  (corfu-cycle t)
+  (corfu-auto t)
+  (corfu-auto-prefix 2)
+  (corfu-auto-delay 0.0)
+  (corfu-popupinfo-delay '(0.5 . 0.2))
+  (corfu-on-exact-match nil)            ; don't auto-expand snippets
+  ;; Not in evil's ex prompt, with Vertico, or when typing passwords
+  (global-corfu-minibuffer
+   (lambda ()
+     (not (or (bound-and-true-p vertico--input)
+              (eq (current-local-map) read-passwd-map)
+              (eq (current-local-map) evil-ex-completion-map)))))
+  :preface
+  (defun my/corfu-eshell-setup ()
+    (setq-local corfu-quit-at-boundary t
+                corfu-quit-no-match t
+                corfu-auto nil)
+    (corfu-mode 1))
+  :hook (eshell-mode . my/corfu-eshell-setup)
+  :bind (:map corfu-map
+              ("C-n" . corfu-next)
+              ("C-p" . corfu-previous)
+              ("C-m" . corfu-insert))
+  :config
+  (global-corfu-mode 1)
+  (corfu-history-mode 1)
+  (corfu-popupinfo-mode 1))
+
+(use-package nerd-icons-corfu
+  :after corfu
+  :config (add-to-list 'corfu-margin-formatters #'nerd-icons-corfu-formatter))
+
+(use-package cape
+  :demand t
+  :bind ("C-c f" . cape-file)
+  :config
+  (defalias 'my/cape-dabbrev-2 (cape-capf-prefix-length #'cape-dabbrev 2))
+  (add-hook 'completion-at-point-functions #'my/cape-dabbrev-2 90) ; last resort
+  (add-hook 'completion-at-point-functions #'cape-file)
+  ;; No errors or messages from pcomplete
+  (advice-add 'pcomplete-completions-at-point :around #'cape-wrap-silent))
+
+(use-package yasnippet
+  :demand t
+  :custom (yas-snippet-dirs (list (locate-user-emacs-file "snippets")))
+  :config
+  (yas-global-mode 1)
+
+  ;; Used by the Git snippets (e.g. feat)
+  (defun my/yas-scope-paren (paren)
+    "Return PAREN, or \"\" once field 1 was left empty."
+    (let* ((snippet (car (yas-active-snippets)))
+           (field (and snippet (yas--snippet-active-field snippet))))
+      (if (and (equal yas-text "")
+               field
+               (not (eql (yas--field-number field) 1)))
+          ""
+        paren)))
+
+  (defun my/yas-refresh-mirrors ()
+    "Update the mirrors of the current snippet; insert nothing."
+    (when-let* ((snippet (car (yas-active-snippets))))
+      (yas--update-mirrors snippet))
+    nil))
+
+(use-package yasnippet-snippets
+  :after yasnippet)
+
+(use-package yasnippet-capf
+  :after (cape yasnippet)
+  :config (add-hook 'completion-at-point-functions #'yasnippet-capf))
+;; }}}
+
+;;; Navigation {{{
+(use-package vertico
+  :demand t
+  :custom
+  (vertico-resize nil)
+  (vertico-count 14)
+  (vertico-cycle t)
+  :bind (:map vertico-map ("M-C-j" . vertico-quick-jump))
+  :config
+  (vertico-mode 1)
+  (add-hook 'minibuffer-setup-hook #'vertico-repeat-save))
+
+;; Match space-separated words in any order
+(use-package orderless
+  :custom
+  (completion-styles '(orderless substring basic))
+  (completion-category-defaults nil)
+  (completion-category-overrides '((file (styles partial-completion)))))
+
+;; Descriptions next to the candidates
+(use-package marginalia
+  :config (marginalia-mode 1))
+
+(use-package consult
+  :demand t                             ; the link packages in lisp/ wait for it
+  :bind ([remap repeat-complex-command] . consult-complex-command)
+  :config
+  ;; Complete in the minibuffer where Corfu is off
+  (setq completion-in-region-function #'consult-completion-in-region))
+
+;; Actions on the thing at point or the selected candidate
+(use-package embark
+  :demand t
+  :bind (("C-." . embark-act)
+         ("C-SPC" . embark-select))
+  :config
+  (evil-define-key 'normal 'global (kbd "C-.") #'embark-act)
+  (defvar-keymap my/embark-command-map
+    :doc "Actions for commands."
+    :parent embark-general-map
+    "h" #'helpful-command)
+  (add-to-list 'embark-keymap-alist '(command . my/embark-command-map)))
+
+(use-package embark-consult
+  :after (embark consult)
+  :demand t)
+
+(use-package link-hint
+  :bind (("C-c l o" . link-hint-open-link)
+         ("C-c l c" . link-hint-copy-link)))
+;; }}}
+
+;;; Editing {{{
+(use-package emacs
+  :ensure nil
+  :custom
+  (tab-width 2)
+  (indent-tabs-mode nil)
+  (tab-always-indent nil)
+  :preface
+  ;; https://tony-zorman.com/posts/join-lines-comments.html
+  (defun my/delete-indentation (&optional arg beg end)
+    "Like `delete-indentation', but also remove comment starters when joining.
+ARG, BEG and END are as in `delete-indentation'."
+    (interactive
+     (progn (barf-if-buffer-read-only)
+            (cons current-prefix-arg
+                  (and (use-region-p)
+                       (list (region-beginning) (region-end))))))
+    (setq deactivate-mark t)
+    (if (and beg (not arg))
+        ;; Region is active. Go to END, but only if it spans multiple lines.
+        (and (goto-char beg)
+             (> end (line-end-position))
+             (goto-char end))
+      ;; Region is inactive. Set a loop sentinel
+      ;; (subtracting 1 in order to compare less than BOB).
+      (setq beg (1- (line-beginning-position (and arg 2))))
+      (when arg (forward-line)))
+    (let ((prefix (and (> (length comment-start) 0)
+                       (regexp-quote comment-start))))
+      (while (and (> (line-beginning-position) beg)
+                  (forward-line 0)
+                  (= (preceding-char) ?\n))
+        (if (save-excursion (forward-line -1) (eolp))
+            (delete-char -1)
+          (delete-char -1)
+          ;; Only strip the comment starter if the previous line is a comment too.
+          (let ((prev-comment-p
+                 (and prefix            ; nil in modes without comments
+                      (save-excursion
+                        (back-to-indentation)
+                        (looking-at prefix)))))
+            (delete-horizontal-space)
+            (while (and prev-comment-p (looking-at prefix))
+              (replace-match "" t t))
+            (fixup-whitespace))))))
+  :config
+  (advice-add 'delete-indentation :override #'my/delete-indentation))
+
+;; C-h and C-w work in isearch as they do in insert state
+(use-package isearch
+  :ensure nil
+  :no-require t
+  :preface
+  (defun my/isearch-delete-char ()
+    "Delete the last character of the search string."
+    (interactive)
+    (unless (equal isearch-string "") (isearch-pop-state))
+    (isearch-update))
+
+  (defun my/isearch-delete-word-backward ()
+    "Delete the last word of the search string."
+    (interactive)
+    (setq isearch-string
+          (replace-regexp-in-string "\\W*\\w*\\'" "" isearch-string)
+          isearch-message
+          (mapconcat #'isearch-text-char-description isearch-string ""))
+    (isearch-search-and-update))
+  :init
+  (define-key isearch-mode-map (kbd "C-h") #'my/isearch-delete-char)
+  (define-key isearch-mode-map (kbd "C-w") #'my/isearch-delete-word-backward))
+
+;; Trim trailing spaces, but only on lines that were edited
 (use-package ws-butler
-  :straight (:type git :host github :repo "emacsmirror/nongnu_elpa" :branch "elpa/ws-butler")
-  :hook ((text-mode . ws-butler-mode)
-         (prog-mode . ws-butler-mode)))
+  :hook ((text-mode prog-mode) . ws-butler-mode))
 
 (use-package elec-pair
   :ensure nil
-  :hook (emacs-lisp-mode . (lambda ()
-                             (setq-local electric-pair-preserve-balance t)))
-  :custom
-  (electric-pair-preserve-balance nil)
-  :config
-  (electric-pair-mode t)
-
-  ;; ---------- Case 1: don't pair when text follows the cursor ----------
+  :preface
   (defun my/ignore-elec-pairs (c)
     "Return non-nil to inhibit pairing of C.
 Called after C has been inserted, so `following-char' is the char after it
 and (char-before (1- (point))) is the char before it."
     (or
-     ;; no $ pairing inside org src blocks
+     ;; No $ pairing inside Org src blocks
      (and (eq c ?$)
           (derived-mode-p 'org-mode)
           (org-in-src-block-p))
-     ;; a quote typed right after a word char is a closing quote / apostrophe
+     ;; A quote typed right after a word char is a closing quote or apostrophe
      (and (or (eq (char-syntax c) ?\") (eq c ?'))
           (let ((prev (char-before (1- (point)))))
             (and prev (memq (char-syntax prev) '(?w ?_)))))
-     ;; only pair if followed by eol, whitespace, a closer, punctuation or a quote
+     ;; Only pair if followed by eol, whitespace, a closer, punctuation or a quote
      (not (or (eolp)
               (memq (char-syntax (following-char)) '(?\s ?\) ?. ?\"))))))
 
-  (setq electric-pair-inhibit-predicate #'my/ignore-elec-pairs)
+  (defun my/elec-pair-preserve-balance ()
+    (setq-local electric-pair-preserve-balance t))
+  :custom
+  (electric-pair-preserve-balance nil)
+  (electric-pair-inhibit-predicate #'my/ignore-elec-pairs)
+  :hook (emacs-lisp-mode . my/elec-pair-preserve-balance)
+  :init (electric-pair-mode 1))
 
-  ;; ---------- org / LaTeX: cases 2, 3 and 4 ----------
+(use-package abbrev
+  :ensure nil
+  :custom
+  (save-abbrevs 'silently)
+  :config
+  (setq-default abbrev-mode t)
+  (let ((abbrevs '(("latex" "LaTeX" nil 1))))
+    (define-abbrev-table 'latex-mode-abbrev-table abbrevs)
+    (define-abbrev-table 'org-mode-abbrev-table abbrevs)))
+
+;;;; Spell checking {{{
+(use-package ispell
+  :ensure nil
+  :defer t
+  :preface
+  (defun my/save-word-to-dictionary ()
+    "Add the word at point to the personal dictionary."
+    (interactive)
+    (pcase (flyspell-get-word)
+      (`(,word ,beg ,end . ,_)
+       (flyspell-do-correct 'save nil word (point) beg end (point))
+       (message "Word \"%s\" added to dictionary." word))
+      (_ (user-error "No word at point"))))
+
+  (defun my/remove-word-from-dictionary ()
+    "Remove the word at point from the personal dictionary."
+    (interactive)
+    (let ((word (or (thing-at-point 'word t) (user-error "No word at point")))
+          (file (getenv "DICPATH")))
+      (with-temp-file file
+        (insert-file-contents file)
+        (goto-char (point-min))
+        (while (re-search-forward (format "^%s$" (regexp-quote word)) nil t)
+          (forward-line 0)
+          (delete-line)))
+      (message "Word \"%s\" removed from dictionary." word)))
+  :init
+  (evil-define-key 'normal 'global
+    (kbd "zg") #'my/save-word-to-dictionary
+    (kbd "zw") #'my/remove-word-from-dictionary)
+  :config
+  (setq ispell-program-name (executable-find "hunspell")
+        ispell-personal-dictionary (getenv "DICPATH")
+        ispell-alternate-dictionary ispell-personal-dictionary
+        ispell-dictionary "en_US"
+        ispell-local-dictionary-alist
+        '(("en_US"
+           "[[:alpha:]]"                ; casechars
+           "[^[:alpha:]]"               ; not-casechars
+           "['’]"                       ; straight and curly apostrophe, for couldn't
+           nil                          ; many-otherchars-p
+           ("-d" "en_US")
+           nil
+           utf-8))))
+
+(use-package flyspell
+  :ensure nil
+  :hook ((text-mode . flyspell-mode)
+         (prog-mode . flyspell-prog-mode)) ; comments and strings only
+  :config
+  (evil-define-key nil flyspell-mode-map
+    (kbd "C-,") nil
+    (kbd "C-M-i") nil)
+  (evil-define-key 'insert flyspell-mode-map
+    (kbd "C-l") #'flyspell-auto-correct-previous-word))
+;; }}}
+
+;;;; Config file types {{{
+(use-package i3wm-config-mode
+  :preface
+  (defun my/no-auto-indent ()
+    "Disable automatic indentation in this buffer."
+    (setq-local indent-line-function (lambda () 'noindent)))
+  :mode ("/sway/.*config.*/" "/sway/config\\'")
+  :hook (i3wm-config-mode . my/no-auto-indent))
+
+(use-package crontab-mode
+  :mode "\\.cron\\'")
+;; }}}
+
+;; Used by lsp-mode to show diagnostics
+(use-package flycheck
+  :defer t)
+;; }}}
+
+;;; Git {{{
+(use-package vc
+  :ensure nil
+  :defer t
+  :custom (vc-follow-symlinks t))       ; visit the real file behind a symlink
+
+(use-package magit
+  :commands (magit-file-stage magit-file-unstage)
+  :custom
+  (magit-format-file-function #'magit-format-file-nerd-icons)
+  (magit-display-buffer-function #'magit-display-buffer-same-window-except-diff-v1)
+  (magit-repository-directories
+   (when-let* ((dir (getenv "DOTFILES_DIR"))) (list (cons dir 0))))
+  (evil-collection-magit-use-y-for-yank t)
+  (evil-collection-magit-want-horizontal-movement t)
+  :preface
+  (defun my/magit-open-in-editor (file)
+    "Open FILE, by default the one at point, in $EDITOR_GUI."
+    (interactive (list (magit-file-at-point t t)))
+    (start-process-shell-command
+     "editor" nil (concat (getenv "EDITOR_GUI") " " (shell-quote-argument file))))
+
+  (defun my/magit-synced ()
+    "Align the current repo's HEAD with origin, without touching files, then open Magit."
+    (interactive)
+    (require 'magit)
+    (let ((default-directory (or (locate-dominating-file default-directory ".git")
+                                 (user-error "Not inside a git repo"))))
+      (call-process "git" nil nil nil "fetch" "-q" "origin")
+      (call-process "git" nil nil nil "reset" "-q" "origin/main")
+      (magit-status-setup-buffer default-directory)))
+  :config
+  (setenv "PINENTRY_USER_DATA" "gnome") ; use the graphical pinentry
+  (evil-define-key 'normal magit-status-mode-map
+    (kbd "?") #'evil-search-backward
+    (kbd "<return>") #'my/magit-open-in-editor))
+
+;; Changed lines in the margin
+(use-package git-gutter
+  :custom
+  (git-gutter:update-interval 2)
+  (git-gutter:visual-line t)
+  (git-gutter:window-width 1)
+  :hook ((prog-mode conf-mode) . git-gutter-mode)
+  :commands (git-gutter:previous-hunk git-gutter:next-hunk git-gutter:popup-hunk
+             git-gutter:stage-hunk git-gutter:revert-hunk)
+  :init
+  (evil-collection-define-key 'normal 'global-map
+    (kbd "[g") #'git-gutter:previous-hunk
+    (kbd "]g") #'git-gutter:next-hunk))
+
+;; Step through the history of a file
+(use-package git-timemachine
+  :defer t
+  :config
+  (evil-define-minor-mode-key 'normal 'git-timemachine-mode
+    (kbd "C-n") #'git-timemachine-show-next-revision
+    (kbd "C-p") #'git-timemachine-show-previous-revision))
+
+(use-package browse-at-remote
+  :defer t)
+
+;; .gitconfig, .gitignore and .gitattributes
+(use-package git-modes)
+;; }}}
+
+;;; LaTeX {{{
+(use-package tex
+  :ensure auctex
+  :defer t
+  :custom
+  (TeX-PDF-mode t)
+  (TeX-source-correlate-start-server t)
+  (TeX-output-dir "./tex_output")
+  (TeX-auto-save t)
+  (TeX-parse-self t)
+  (TeX-electric-escape nil)
+  (TeX-error-overview-open-after-TeX-run nil)
+  (LaTeX-command "latex -synctex=1")
+  :hook ((LaTeX-mode . TeX-source-correlate-mode)
+         (LaTeX-mode . prettify-symbols-mode))
+  :config
+  ;; Zathura, with inverse search back to this Emacs server
+  (add-to-list 'TeX-expand-list '("%sn" (lambda () server-name)))
+  (add-to-list 'TeX-view-program-list
+               '("Zathura"
+                 ("zathura %o"
+                  (mode-io-correlate " --synctex-forward %n:0:\"%b\" -x \"emacsclient --socket-name=%sn +%{line} %{input}\""))
+                 "zathura"))
+  (add-to-list 'TeX-view-program-selection '(output-pdf "Zathura")))
+
+;; Math templates and environments. C-j expands or moves to the next field.
+(use-package cdlatex
+  :hook ((LaTeX-mode . turn-on-cdlatex)
+         (org-mode . org-cdlatex-mode))
+  :custom
+  (cdlatex-math-symbol-alist
+   '((?2 ("^2" "\\sqrt{?}" ""))
+     (?3 ("^3" "\\sqrt[3]{?}" ""))
+     (?F ("\\Phi"))
+     (?. ("\\cdot" "\\dots"))
+     (?: ("\\vdots" "\\ddots"))
+     (?* ("\\times" "\\star" "\\ast"))))
+  (cdlatex-math-modify-alist
+   '((?b "\\bm" "\\textbf" t nil nil)
+     (?B "\\mathbb" nil t nil)))
+  :preface
+  (defun my/org-math-p-before-dollar (orig-fun &rest args)
+    "Say point is in math if it is before a $, else call ORIG-FUN with ARGS.
+Hide `this-command', for which Org would always claim to be in math, so
+that `cdlatex-math-symbol' inserts the $$ itself."
+    (or (eq (following-char) ?$)
+        (let ((this-command 'ignore))
+          (apply orig-fun args))))
+  :init
+  (with-eval-after-load 'org-cdlatex
+    (evil-define-key 'insert org-cdlatex-mode-map (kbd "C-j") #'cdlatex-tab)
+    (advice-add 'org--math-p :around #'my/org-math-p-before-dollar)))
+
+;; Snippets that expand as you type
+(use-package laas
+  :hook ((LaTeX-mode . laas-mode)
+         (org-mode . laas-mode))
+  :config
+  (defun my/aas-wordish-char-p (ch)
+    (and ch (memq (char-syntax ch) '(?w ?_))))
+
+  (defun my/nonmath-standalone-dm-p ()
+    "Expand only when the key is exactly \"dm\" as a standalone token, outside math."
+    (and (not (texmathp))
+         ;; point is at *start* of the key when :cond runs
+         (string= aas-transient-snippet-key "dm")
+         (looking-at "dm")
+         ;; require boundary before
+         (not (my/aas-wordish-char-p (char-before)))
+         ;; require boundary after
+         (not (my/aas-wordish-char-p
+               (save-excursion
+                 (forward-char (length aas-transient-snippet-key))
+                 (char-after))))))
+
+  (aas-set-snippets 'laas-mode
+    ;; set condition!
+    ;; :cond #'my/tex-nonmathp
+    :cond #'my/nonmath-standalone-dm-p
+    "dm" '(yas "\\[
+                                   `(save-excursion (previous-line)(make-string (current-indentation) ?\s))`$0
+                                \\] ")
+    :cond #'texmathp ; expand only while in math
+    "t=" "\\triangleq"
+    "Sum" '(yas "\\sum\\limits_{$1}^{$2} $0")
+    "Prod" '(yas "\\prod\\limits_{$1}^{$2} $0")
+    ;; add accent snippets
+    :cond #'laas-object-on-left-condition
+    "qq" (lambda () (interactive) (laas-wrap-previous-object "sqrt"))))
+
+;; Text objects and toggles for math and environments
+(use-package evil-tex
+  :hook ((LaTeX-mode . evil-tex-mode)
+         (org-mode . evil-tex-mode))
+  :config (evil-tex-bind-to-cdlatex-accents-map '(("b" . "bm") ("t" . "text"))))
+;; }}}
+
+;;; Org {{{
+;;;; General {{{
+(use-package org
+  :ensure nil
+  :defer t
+  :custom
+  (org-directory my/notes-dir)
+  (org-default-notes-file (expand-file-name "capture.org" my/notes-dir))
+  (org-startup-folded t)
+  (org-link-keep-stored-after-insertion t)
+  (org-cycle-include-plain-lists 'integrate) ; keep items folded when cycling
+  (org-cycle-separator-lines -1)        ; no empty lines needed to fold subtrees
+  (org-enforce-todo-dependencies t)
+  (org-use-tag-inheritance nil)         ; #+filetags: would tag every heading
+  ;; Appearance
+  (org-ellipsis " ▾")
+  (org-hide-emphasis-markers t)
+  (org-hidden-keywords '(title))
+  (org-pretty-entities t)               ; \alpha -> α
+  (org-pretty-entities-include-sub-superscripts nil)
+  :preface
+  (defun my/org-mode-setup ()
+    (org-indent-mode 1)
+    (auto-fill-mode 1)
+    (display-line-numbers-mode 0))
+
+  (defun my/org-indent-maybe-h ()
+    "Indent the current item (header or item), if possible.
+Made for `org-tab-first-hook' in evil-mode."
+    (interactive)
+    (cond ((not (and (bound-and-true-p evil-local-mode)
+                     (evil-insert-state-p)))
+           nil)
+          ((and (bound-and-true-p org-cdlatex-mode)
+                (or (org-inside-LaTeX-fragment-p)
+                    (org-inside-latex-macro-p)))
+           nil)
+          ((org-at-item-p)
+           (if (eq this-command 'org-shifttab)
+               (org-outdent-item-tree)
+             (org-indent-item-tree))
+           t)
+          ((org-at-heading-p)
+           (ignore-errors
+             (if (eq this-command 'org-shifttab)
+                 (org-promote)
+               (org-demote)))
+           t)
+          ((org-in-src-block-p t)
+           (save-window-excursion
+             (org-babel-do-in-edit-buffer
+              (call-interactively #'indent-for-tab-command)))
+           t)
+          ((and (save-excursion
+                  (skip-chars-backward " \t")
+                  (bolp))
+                (org-in-subtree-not-table-p))
+           (call-interactively #'tab-to-tab-stop)
+           t)))
+  :hook (org-mode . my/org-mode-setup)
+  :config
+  (require 'ol-man)                     ; man: links
+  (add-hook 'org-tab-first-hook #'my/org-indent-maybe-h)
+  (keymap-set org-mode-map "C-x n t" #'org-toggle-narrow-to-subtree)
+  ;; Save all files after 5 idle minutes
+  (run-with-idle-timer (* 5 60) t #'save-some-buffers t))
+
+;; `custom-set-faces', because the theme overrides :custom-face.
+;; These also stay when the theme changes.
+(use-package org-faces
+  :ensure nil
+  :defer t
+  :init
+  (custom-set-faces
+   `(org-level-1 ((t (:family ,my/default-font :weight bold :height 1.25))))
+   `(org-level-2 ((t (:family ,my/default-font :weight bold :height 1.15))))
+   `(org-level-3 ((t (:family ,my/default-font :weight bold :height 1.05))))
+   `(org-level-4 ((t (:family ,my/default-font :weight bold :height 1.1))))
+   `(org-level-5 ((t (:family ,my/default-font :weight bold :height 1.1))))
+   `(org-level-6 ((t (:family ,my/default-font :weight bold :height 1.1))))
+   `(org-level-7 ((t (:family ,my/default-font :weight bold :height 1.1))))
+   `(org-level-8 ((t (:family ,my/default-font :weight bold :height 1.1))))
+   `(org-document-info ((t (:foreground "dark orange"))))
+   `(org-document-info-keyword ((t (:inherit (shadow fixed-pitch)))))
+   `(org-indent ((t (:inherit (org-hide fixed-pitch)))))
+   `(org-link ((t (:foreground "royal blue" :underline t))))
+   `(org-meta-line ((t (:inherit (font-lock-comment-face fixed-pitch)))))
+   `(org-property-value ((t (:inherit fixed-pitch))))
+   `(org-special-keyword ((t (:inherit (font-lock-comment-face fixed-pitch)))))
+   `(org-tag ((t (:inherit (shadow fixed-pitch) :weight bold :height 0.8))))
+   `(org-verbatim ((t (:inherit (shadow fixed-pitch)))))))
+
+(use-package org-latex-preview
+  :ensure nil
+  :defer t
+  :config
+  (setq org-latex-preview-appearance-options
+        (plist-put (copy-sequence org-latex-preview-appearance-options) :zoom 1.25))
+  ;; Start from the default, so that reloading this file doesn't add it twice
+  (setq org-latex-preview-preamble
+        (concat (eval (car (get 'org-latex-preview-preamble 'standard-value)) t)
+                "\n\\def\\orgpreview{}"
+                "\n\\input{$HOME/.config/latex/preamble.tex}"
+                "\n\\everymath{\\displaystyle}"))) ; bigger inline math
+
+;; Jump to visible text; used for refiling
+(use-package avy
+  :commands avy-org-refile-as-child)
+;; }}}
+
+;;;; TODO keywords {{{
+(use-package org
+  :ensure nil
+  :defer t
+  :preface
+  (defface my/org-todo-default '((t :weight bold :inverse-video t :height 0.8))
+    "Base face for TODO keywords.")
+
+  (defun my/org-todo-face (keyword color)
+    "Return an `org-todo-keyword-faces' entry showing KEYWORD as a COLOR box."
+    `(,keyword :foreground ,color :inherit my/org-todo-default :box (:line-width 3 :color ,color)))
+  :custom
+  ;; `my/org-id--todo-re' and `my/org-sort-todo-order' list these too
+  (org-todo-keywords '((sequence "TODO(t)" "NEXT(n)" "|" "DONE(d)")
+                       (sequence "BLOCKED(b@)" "|" "CANCELED(c@/!)")))
+  (org-todo-keyword-faces
+   (list (my/org-todo-face "TODO" "red4")
+         (my/org-todo-face "NEXT" "DarkCyan")
+         (my/org-todo-face "BLOCKED" "darkorange3")
+         (my/org-todo-face "DONE" "forest green")
+         (my/org-todo-face "CANCELED" "forest green")))
+  (org-log-done 'time)
+  (org-log-into-drawer t)
+  (org-log-repeat nil))                 ; don't log every repeat as done
+;; }}}
+
+;;;; Editing helpers {{{
+(use-package org
+  :ensure nil
+  :defer t
+  :preface
   (defvar my/display-math-indent 4
     "Indentation of the body of a $$ ... $$ block, relative to the $$.")
 
@@ -378,8 +1181,7 @@ and (char-before (1- (point))) is the char before it."
     (if (and (eq (char-after) ?')
              (not (bolp))
              (not (eq (char-syntax (char-before)) ?\s)))
-        ;; closing an existing pair: step over it
-        (forward-char)
+        (forward-char)                  ; closing an existing pair: step over it
       (call-interactively #'self-insert-command)
       (unless (or (org-in-src-block-p)
                   (my/ignore-elec-pairs ?'))
@@ -394,265 +1196,46 @@ and (char-before (1- (point))) is the char before it."
           (insert "\n")
           (save-excursion
             (insert "\n")
-            (indent-to col))  ; closing $$ lines up with the opening one
+            (indent-to col))            ; closing $$ lines up with the opening one
           (indent-to (+ col my/display-math-indent)))
       (call-interactively #'org-return)))
 
-  (with-eval-after-load 'org
-    (modify-syntax-entry ?$ "\"" org-mode-syntax-table)
-    (define-key org-mode-map (kbd "$")   #'my/org-dollar)
-    (define-key org-mode-map (kbd "'")   #'my/org-quote)
-    (define-key org-mode-map (kbd "RET") #'my/org-return))
-  )
+  (defun my/org-join-strip-bullets (orig beg end &rest args)
+    "Strip list bullets and checkboxes from lines that `evil-join' pulls up.
+ORIG, BEG, END and ARGS are the advised function and its arguments."
+    (if (not (derived-mode-p 'org-mode))
+        (apply orig beg end args)
+      (let ((end-m (copy-marker end)))
+        (save-excursion
+          (goto-char beg)
+          (dotimes (_ (max 1 (1- (count-lines beg end))))
+            (forward-line 1)
+            (when (and (org-at-item-p)
+                       (looking-at "[ \t]*\\(?:[-+*]\\|[0-9]+[.)]\\|[A-Za-z][.)]\\)[ \t]+\\(?:\\[[ X-]\\][ \t]*\\)?"))
+              (replace-match ""))))
+        (unwind-protect
+            (apply orig beg (marker-position end-m) args)
+          (set-marker end-m nil)))))
+  :config
+  (modify-syntax-entry ?$ "\"" org-mode-syntax-table)
+  (keymap-set org-mode-map "$" #'my/org-dollar)
+  (keymap-set org-mode-map "'" #'my/org-quote)
+  (keymap-set org-mode-map "RET" #'my/org-return)
+  (advice-add 'evil-join :around #'my/org-join-strip-bullets)
+  (advice-add 'evil-join-whitespace :around #'my/org-join-strip-bullets))
+;; }}}
 
-
-(use-package flycheck)
-
-;; Spell checking
-(use-package flyspell
+;;;; Link completion {{{
+(use-package org
   :ensure nil
-  :custom
-  ;; Showing error messages slows down using flyspell-buffer
-  (flyspell-issue-message-flag t)
-  :hook (;; Enable spelling mode for files
-         ;; Enable flyspell for comments and strings only in programming modes
-         (text-mode . flyspell-mode)
-         (prog-mode . flyspell-prog-mode)
-         (evil-collection-setup . (lambda (mode-keymaps &rest _rest)
-                                    ;; Remove annoying bindings
-                                    (evil-define-key nil flyspell-mode-map (kbd "C-,") nil)
-                                    (evil-define-key nil flyspell-mode-map (kbd "C-M-i") nil)
-
-                                    ;; Correct last misspelled word
-                                    (evil-define-key 'insert flyspell-mode-map "\C-l"  'flyspell-auto-correct-previous-word)
-                                    ;; Spell checking toggle with yos
-                                    (evil-collection-define-operator-key 'yank 'global-map "os" #'flyspell-mode)
-                                    )))
-  )
-
-
-(with-eval-after-load "ispell"
-  ;; Use hunspell instead of ispell
-  (setq ispell-program-name (executable-find "hunspell"))
-  (setq ispell-personal-dictionary (getenv "DICPATH"))
-  (setq ispell-alternate-dictionary ispell-personal-dictionary)
-  ;; Allow for correct spell checking for couldn in couldn't
-  (setq ispell-local-dictionary-alist
-        '(("en_US"
-           "[[:alpha:]]"      ; casechars
-           "[^[:alpha:]]"     ; not-casechars
-           "['’]"             ; otherchars: straight AND curly apostrophe
-           nil                ; many-otherchars-p
-           ("-d" "en_US")     ; args passed to hunspell
-           nil
-           utf-8)))
-
-  (setq ispell-dictionary "en_US")
-  )
-
-(defun my/save-word-to-dictionary ()
-  (interactive)
-  (let ((current-location (point))
-        (word (flyspell-get-word)))
-    (when (consp word)
-      (flyspell-do-correct 'save nil (car word) current-location (cadr word) (caddr word) current-location))
-    (message "Word \"%s\" added to dictionary." (car word))
-    )
-  )
-
-(defun my/remove-word-from-dictionary ()
-  (interactive)
-  (let ((word (thing-at-point 'word)))
-    (with-temp-file (getenv "DICPATH")
-      (insert-file-contents (getenv "DICPATH"))
-      (goto-char (point-min))
-      (while (re-search-forward (concat "^" word "$") nil t)
-        (kill-whole-line)))
-    (message "Word \"%s\" removed from dictionary." word)))
-
-;; Add vim's binding
-(with-eval-after-load 'evil
-  (evil-define-key 'normal 'global (kbd "zg")  #'my/save-word-to-dictionary)
-  (evil-define-key 'normal 'global (kbd "zw")  #'my/remove-word-from-dictionary)
-  )
-
-;; Expands on conf-mode for i3 config files
-(use-package i3wm-config-mode
-  :custom
-  indent-line-function (lambda () "noindent") "Disable auto-indentation"
-  :config
-  ;; Enable mode for sway config files as well
-  (add-to-list 'auto-mode-alist '("/sway/.*config.*/" . i3wm-config-mode))
-  (add-to-list 'auto-mode-alist '("/sway/config\\'" . i3wm-config-mode))
-  )
-
-(use-package crontab-mode
-  :init
-  (add-to-list 'auto-mode-alist '("\\.cron\\'" . crontab-mode)))
-
-;; Snippet engine
-(use-package yasnippet
-  :custom
-  (yas-snippet-dirs (list (concat user-emacs-directory "snippets")))
-  :config
-  (yas-global-mode t)
-  (use-package yasnippet-snippets)
-
-  ;; Functions Used by Git snippets (e.g., feat)
-  (defun my/yas-scope-paren (paren)
-    "Return PAREN, or \"\" once field 1 was left empty."
-    (let* ((snippet (car (yas-active-snippets)))
-           (field (and snippet (yas--snippet-active-field snippet))))
-      (if (and (equal yas-text "")
-               field
-               (not (eql (yas--field-number field) 1)))
-          ""
-        paren)))
-
-  (defun my/yas-refresh-mirrors ()
-    "Update the mirrors of the current snippet; insert nothing."
-    (let ((snippet (car (yas-active-snippets))))
-      (when snippet (yas--update-mirrors snippet)))
-    nil)
-  )
-
-(use-package abbrev
-  :straight nil
-  :ensure nil
-  :custom
-  (save-abbrevs 'silently)
-  :config
-  (setq-default abbrev-mode t)
-  (setq abbrev-list '(("latex" "LaTeX" nil 1)))
-
-  (define-abbrev-table 'latex-mode-abbrev-table
-    abbrev-list)
-
-  (define-abbrev-table 'org-mode-abbrev-table
-    abbrev-list)
-  )
-
-;; Source https://tony-zorman.com/posts/join-lines-comments.html
-(defun delete-indentation (&optional arg beg end)
-  "Join this line to previous and fix up whitespace at join.
-If there is a fill prefix, delete it from the beginning of this
-line.
-With prefix ARG, join the current line to the following line.
-When BEG and END are non-nil, join all lines in the region they
-define.  Interactively, BEG and END are, respectively, the start
-and end of the region if it is active, else nil.  (The region is
-ignored if prefix ARG is given.)
-
-When joining lines, smartly delete comment beginnings, such that one
-does not have to do this by oneself."
-  (interactive
-   (progn (barf-if-buffer-read-only)
-          (cons current-prefix-arg
-                (and (use-region-p)
-                     (list (region-beginning) (region-end))))))
-  ;; Consistently deactivate mark even when no text is changed.
-  (setq deactivate-mark t)
-  (if (and beg (not arg))
-      ;; Region is active.  Go to END, but only if region spans
-      ;; multiple lines.
-      (and (goto-char beg)
-           (> end (line-end-position))
-           (goto-char end))
-    ;; Region is inactive.  Set a loop sentinel
-    ;; (subtracting 1 in order to compare less than BOB).
-    (setq beg (1- (line-beginning-position (and arg 2))))
-    (when arg (forward-line)))
-  (let ((prefix (and (> (length comment-start) 0)
-                     (regexp-quote comment-start))))
-    (while (and (> (line-beginning-position) beg)
-                (forward-line 0)
-                (= (preceding-char) ?\n))
-      (if (save-excursion (forward-line -1) (eolp))
-          (delete-char -1)
-        (delete-char -1)
-        ;; If the appended line started with the fill prefix, delete it.
-        (let ((prev-comment?            ; Don't delete the start of a comment.
-               (save-excursion
-                 (back-to-indentation)
-                 (looking-at prefix))))
-          (delete-horizontal-space)
-          (while (and prev-comment? prefix (looking-at prefix))
-            (replace-match "" t t))
-          (fixup-whitespace))))))
-
-;; Auto completion
-(use-package corfu
-  :custom
-  (corfu-cycle t)                 ; Allows cycling through candidates
-  (corfu-auto t)                  ; Enable auto completion
-  (corfu-auto-prefix 2)
-  (corfu-auto-delay 0.0)
-  (corfu-popupinfo-delay '(0.5 . 0.2))
-  (corfu-preview-current 'insert) ; Do not preview current candidate
-  (corfu-preselect-first nil)
-  (corfu-on-exact-match nil)      ; Don't auto expand tempel snippets
-
-  ;; Optionally use TAB for cycling, default is `corfu-complete'.
-  :bind (:map corfu-map
-              ("C-n"        . corfu-next)
-              ("C-p"      . corfu-previous)
-              ("C-m" . corfu-insert))
-
-  :init
-  (global-corfu-mode)
-  (corfu-history-mode)
-  (corfu-popupinfo-mode) ; Popup completion info
-  :config
-  (add-hook 'eshell-mode-hook
-            (lambda () (setq-local corfu-quit-at-boundary t
-                                   corfu-quit-no-match t
-                                   corfu-auto nil)
-              (corfu-mode))))
-
-(use-package kind-icon
-  :after corfu
-  :custom
-  (kind-icon-default-face 'corfu-default) ; to compute blended backgrounds correctly
-  :config
-  (add-to-list 'corfu-margin-formatters #'kind-icon-margin-formatter)
-  (add-hook 'my-completion-ui-mode-hook
-   	        (lambda ()
-   	          (setq completion-in-region-function
-   		              (kind-icon-enhance-completion
-   		               completion-in-region-function))))
-  )
-
-;; Use company backends for Corfu
-(use-package company)
-
-(use-package cape
-  :bind ("C-c f" . cape-file)
-  :init
-  ;; Add `completion-at-point-functions', used by `completion-at-point'.
-  (defalias 'dabbrev-after-2 (cape-capf-prefix-length #'cape-dabbrev 2))
-
-  (add-to-list 'completion-at-point-functions 'dabbrev-after-2 t)
-  (cl-pushnew #'cape-file completion-at-point-functions)
-  :config
-  ;; Silence then pcomplete capf, no errors or messages!
-  (advice-add 'pcomplete-completions-at-point :around #'cape-wrap-silent)
-
-  ;; Ensure that pcomplete does not write to the buffer
-  ;; and behaves as a pure `completion-at-point-function'.
-  (advice-add 'pcomplete-completions-at-point :around #'cape-wrap-properties)
-
-  (use-package yasnippet-capf
-    :after cape
-    :config
-    (add-to-list 'completion-at-point-functions #'yasnippet-capf))
-
-  ;; {{{ Allow id auto-completion with [[]]
+  :defer t
+  :preface
   (defvar my/org-id--file-cache (make-hash-table :test #'equal)
     "FILE -> (MTIME . CANDIDATES).")
 
   (defvar my/org-id--todo-re
-    (concat "\\`" (regexp-opt '("TODO" "NEXT" "WAIT" "DONE" "CANCELLED")) "[ \t]+")
-    "Leading keywords to strip from headings. Adjust to your setup.")
+    (concat "\\`" (regexp-opt '("TODO" "NEXT" "BLOCKED" "DONE" "CANCELED")) "[ \t]+")
+    "Leading keywords to strip from headings. Keep in sync with `org-todo-keywords'.")
 
   (defun my/org-id--clean-heading (h)
     (let ((case-fold-search nil))
@@ -716,12 +1299,7 @@ does not have to do this by oneself."
                   (when (looking-at "\\]\\]") (delete-char 2)) ; electric-pair leftovers
                   (insert (org-link-make-string (concat "id:" id) str))))))))
 
-  (add-hook 'org-mode-hook
-            (lambda ()
-              (require 'org-id)
-              (add-hook 'completion-at-point-functions #'my/org-id-capf nil t)))
-
-  ;; Headline auto-completion within buffer within []
+  ;; Headings of this buffer, inside a single [...]
   (defun my/org-headline-link-capf ()
     "Complete headlines inside single [...] and turn them into [[*Heading]]."
     (when (and (derived-mode-p 'org-mode)
@@ -760,710 +1338,163 @@ does not have to do this by oneself."
                     (goto-char open)
                     (insert (format "[[*%s]]" str)))))))))
 
-  (defun my/org-setup-headline-link-capf ()
+  (defun my/org-link-capf-setup ()
+    "Complete IDs after [[ and headings of this buffer inside [...]."
+    (require 'org-id)
+    (add-hook 'completion-at-point-functions #'my/org-id-capf nil t)
     ;; Depth -90 puts it ahead of Org's own pcomplete capf.
-    (add-hook 'completion-at-point-functions
-              #'my/org-headline-link-capf -90 t))
-
-  (add-hook 'org-mode-hook #'my/org-setup-headline-link-capf)
-  )
-
-(use-package evil
-  :init
-  ;; Needs to be initialized before evil loads
-  ;; Y is y$
-  (setq evil-want-Y-yank-to-eol t)
-  :demand t
-  :custom
-  ;; Needed by evil-collection
-  (evil-want-keybinding nil)
-  ;; Use evil search module
-  (evil-search-module 'evil-search)
-  ;; Use <C-u> to scroll up
-  (evil-want-C-u-scroll t)
-  (evil-want-C-u-delete t)
-  ;; Adjust splitting position
-  (evil-split-window-below t)
-  (evil-vsplit-window-right t)
-  ;; Needed for redo functionality
-  (evil-undo-system 'undo-tree)
-  ;; Don't show previous command at  prompt
-  (evil-want-empty-ex-last-command nil)
-  ;; Yank the replaced text after pasting
-  (evil-kill-on-visual-paste t)
-
-  ;; Tab width
-  (tab-width 2)
-  (evil-shift-width tab-width)
-  (indent-tabs-mode nil)
-  (tab-always-indent nil)
-  :config
-  (evil-mode 1)
-
-  ;; Support Ibeam cursor for insert mode in the terminal
-  (use-package evil-terminal-cursor-changer
-    :after evil
-    :config
-    (unless (display-graphic-p)
-      (require 'evil-terminal-cursor-changer)
-      (evil-terminal-cursor-changer-activate) ; or (etcc-on)
-      )
-    )
-
-  ;; {{{ Preserve visual mode after shifting (pressing < or >)
-  (defun my/evil-shift-right-visual (&optional count)
-    "Shift the visual selection right and keep it selected."
-    (interactive "p")
-    (evil-shift-right evil-visual-beginning evil-visual-end count)
-    (evil-normal-state)
-    (evil-visual-restore))
-
-  (defun my/evil-shift-left-visual (&optional count)
-    "Shift the visual selection left and keep it selected."
-    (interactive "p")
-    (evil-shift-left evil-visual-beginning evil-visual-end count)
-    (evil-normal-state)
-    (evil-visual-restore))
-
-  (define-key evil-visual-state-map (kbd ">") #'my/evil-shift-right-visual)
-  (define-key evil-visual-state-map (kbd "<") #'my/evil-shift-left-visual)
-  ;; }}}
-
-  ;; Don't enable Corfu in evil's ex prompt (keep it for other minibuffers)
-  (setq global-corfu-minibuffer
-        (lambda ()
-          (not (or (bound-and-true-p vertico--input)
-                   (eq (current-local-map) read-passwd-map)
-                   (eq (current-local-map) evil-ex-completion-map)))))
-
-  ;; Swap C-? & C-h
-  (evil-define-key '(normal insert) 'global  (kbd "C-?") 'help-command)  ;; Bind C-? to help-command
-
-  (evil-define-key 'insert 'key-translation-map [?\C-h] [?\C-?])
-  ;; Change search module to make it work for invisible text in org mode
-  ;; This approach is used instead of using (setq org-fold-core-style 'overlays)
-  ;; since the default value "text-properties" is faster than "overlays"
-  ;; https://github.com/emacs-evil/evil/issues/1630
-  (evil-select-search-module 'evil-search-module 'isearch)
-  (defun my/remove-char-in-isearch-mode ()
-    "Delete last char of the search string."
-    (interactive)
-    (unless (equal isearch-string "") (isearch-pop-state))
-    (isearch-update))
-
-  (define-key isearch-mode-map (kbd "C-h") 'my/remove-char-in-isearch-mode)
-
-  (define-key key-translation-map (kbd "C-<escape>") (kbd "ESC"))
-
-  (defun my/isearch-delete-word-backward ()
-    "Delete the last word from the isearch string."
-    (interactive)
-    (setq isearch-string
-          (replace-regexp-in-string "\\W*\\w*\\'" "" isearch-string)
-          isearch-message
-          (mapconcat #'isearch-text-char-description isearch-string ""))
-    (isearch-search-and-update))
-
-  (define-key isearch-mode-map (kbd "C-w") #'my/isearch-delete-word-backward)
-
-  (evil-define-key 'normal 'global
-    (kbd "0") 'evil-beginning-of-line
-    (kbd "j") 'evil-next-visual-line
-    (kbd "k") 'evil-previous-visual-line
-    (kbd "g0") 'evil-beginning-of-visual-line
-    )
-
-  (evil-define-key nil 'global
-    (kbd "<escape>") 'keyboard-escape-quit
-    (kbd "C-+") 'text-scale-increase
-    (kbd "C--") 'text-scale-decrease
-    (kbd "C-=") #'(lambda () (interactive) (let ((inhibit-message t)) (text-scale-adjust 0)))
-    )
-
-  ;; Paste using <C-S-v>; used for insert_link
-  (evil-define-key 'insert 'global  (kbd "C-S-v") 'evil-paste-after)
-
-  ;; Navigate through start of line, indentation, comment
-  (use-package mwim)
-
-  ;; Emacs' keybinding
-  (evil-define-key 'insert 'global
-    ;; Navigation
-    ;; Line
-    (kbd "C-a") 'mwim-beginning      ;; Navigate through start of line, non-blank, comment
-    (kbd "M-a") 'back-to-indentation
-    (kbd "C-e") 'mwim-end
-    ;; Word
-    (kbd "C-b") 'backward-char
-    (kbd "C-f") 'forward-char
-    (kbd "M-b") 'backward-word
-    (kbd "M-f") 'forward-word
-    (kbd "M-B") 'backward-sexp
-    (kbd "M-F") 'forward-sexp
-    ;; Editing
-    ;; Line
-    (kbd "C-k") 'evil-delete-line
-    ;; Word
-    (kbd "C-d") 'delete-char
-    ;; Kill from current position to start of next word
-    (kbd "M-d") #'(lambda () (interactive) (apply 'evil-delete (list (point) (nth 1 (evil-a-word)))))
-    (kbd "M-w") 'backward-kill-sexp
-    (kbd "M-D") 'kill-sexp
-    )
-
-  ;; Make underscore to be identified as a part of word, so <C-w> removes it
-  (modify-syntax-entry ?_ "w")
-
-  ;; Making text object using https://stackoverflow.com/a/22418983/4921402
-  (defmacro define-and-bind-text-object (key start-regex end-regex)
-    (let ((inner-name (make-symbol "inner-name"))
-          (outer-name (make-symbol "outer-name")))
-      `(progn
-         (evil-define-text-object ,inner-name (count &optional beg end type)
-           (evil-select-paren ,start-regex ,end-regex beg end type count nil))
-         (evil-define-text-object ,outer-name (count &optional beg end type)
-           (evil-select-paren ,start-regex ,end-regex beg end type count t))
-         (define-key evil-inner-text-objects-map ,key (quote ,inner-name))
-         (define-key evil-outer-text-objects-map ,key (quote ,outer-name)))))
-
-  ;; between dollar signs
-  (define-and-bind-text-object "$" "\\$" "\\$")
-  (define-and-bind-text-object "~" "\\~" "\\~")
-
-  (evil-define-operator my/evil-join-keep-point (beg end)
-    "Like `evil-join' (J), but leave the cursor where it is."
-    :motion evil-line
-    :move-point nil
-    (save-excursion (evil-join beg end)))
-
-  (evil-define-key '(normal visual) 'global (kbd "J") #'my/evil-join-keep-point)
-
-  (defun my/org-join-strip-bullets (orig beg end &rest args)
-    "Strip list bullets/checkboxes from lines that `evil-join' pulls up."
-    (if (not (derived-mode-p 'org-mode))
-        (apply orig beg end args)
-      (let ((end-m (copy-marker end)))
-        (save-excursion
-          (goto-char beg)
-          (dotimes (_ (max 1 (1- (count-lines beg end))))
-            (forward-line 1)
-            (when (and (org-at-item-p)
-                       (looking-at "[ \t]*\\(?:[-+*]\\|[0-9]+[.)]\\|[A-Za-z][.)]\\)[ \t]+\\(?:\\[[ X-]\\][ \t]*\\)?"))
-              (replace-match ""))))
-        (unwind-protect
-            (apply orig beg (marker-position end-m) args)
-          (set-marker end-m nil)))))
-
-  (advice-remove 'evil-join #'my/org-strip-bullets-before-join)
-  (advice-remove 'evil-join-whitespace #'my/org-strip-bullets-before-join)
-  (advice-add 'evil-join :around #'my/org-join-strip-bullets)
-  (advice-add 'evil-join-whitespace :around #'my/org-join-strip-bullets)
-
-
-  )
-
-(use-package windresize
-  :after evil
-  :config
-  (setq windresize-increment 5)
-  (evil-define-key 'normal 'global
-    (kbd "C-S-h") 'windresize-left
-    (kbd "C-S-j") 'windresize-down
-    (kbd "C-S-k") 'windresize-up
-    (kbd "C-S-l") 'windresize-right
-    )
-  )
-
-;; Auto update to window size
-(use-package golden-ratio
-  :init
-  (golden-ratio-mode 1)
-  :after (evil evil-collection)
-  :config
-  (defun my/toggle-evil-window-keys-golden-ratio ()
-    (if (bound-and-true-p golden-ratio-mode)
-        ;; Enable
-        (progn
-          (advice-add 'evil-window-down :after 'golden-ratio)
-          (advice-add 'evil-window-up :after 'golden-ratio)
-          (advice-add 'evil-window-right :after 'golden-ratio)
-          (advice-add 'evil-window-left :after 'golden-ratio)
-          )
-      ;; Disable
-      (progn
-        (balance-windows)
-        (advice-remove 'evil-window-down  'golden-ratio)
-        (advice-remove 'evil-window-up  'golden-ratio)
-        (advice-remove 'evil-window-right  'golden-ratio)
-        (advice-remove 'evil-window-left  'golden-ratio)
-        )
-      )
-    )
-  (my/toggle-evil-window-keys-golden-ratio)
-
-  (add-hook 'golden-ratio-mode-hook 'my/toggle-evil-window-keys-golden-ratio)
-
-  (evil-collection-define-key 'normal 'global-map (kbd "C-w m") #'golden-ratio-mode)
-  )
-
-(use-package evil-vimish-fold
-  :init (add-hook 'prog-mode-hook 'evil-vimish-fold-mode)
-  :config (use-package vimish-fold)
-  )
-
-;; Expand/contract selected region
-(use-package expand-region
-  :after evil
-  :config
-  (evil-define-key '(normal visual) 'global
-    (kbd "+") 'er/expand-region
-    (kbd "_") 'er/contract-region)
-  )
-;; Enable C-a
-(use-package evil-numbers
-  :after evil
-  :config
-  (evil-define-key '(normal visual) 'global
-    (kbd "C-a") 'evil-numbers/inc-at-pt
-    ;; (kbd "C-x") 'evil-numbers/dec-at-pt
-    )
-  )
-
-;; Align operator
-(use-package evil-lion
-  :config
-  (setq evil-lion-left-align-key (kbd "g a"))
-  (setq evil-lion-right-align-key (kbd "g A"))
-  (evil-lion-mode)
-  )
-
-(use-package evil-commentary
-  :config (evil-commentary-mode))
-
-(use-package evil-surround
-  :after evil
-  :config
-  (global-evil-surround-mode 1))
-
-;; Jumping between matched tags
-(use-package evil-matchit
-  :config (global-evil-matchit-mode 1))
-
-;; Needed for evil-undo-system
-;; Used instead of undo-fu because of tree visualizer
-(use-package undo-tree
-  ;; t : timestamp
-  ;; d : diff
-  ;; s : selection
-  :after evil
-  :init (global-undo-tree-mode)
-  :custom
-  (undo-tree-auto-save-history nil) ;; Don't make Emacs lag on save
-  (undo-tree-visualizer-diff t)
-  :config
-  ;; Save undo steps between sessions
-  (use-package undo-fu-session)
-  (global-undo-fu-session-mode)
-
-  (evil-set-initial-state 'undo-tree-visualizer-mode 'emacs)
-
-  (evil-define-key 'emacs undo-tree-visualizer-mode-map
-    (kbd "j") 'evil-next-line
-    (kbd "k") 'evil-previous-line
-    (kbd "h") 'undo-tree-visualize-switch-branch-left
-    (kbd "l") 'undo-tree-visualize-switch-branch-right
-    ;; Revert back
-    (kbd "C-[") 'undo-tree-visualizer-abort
-    (kbd "q") 'undo-tree-visualizer-abort
-    ;; Accept changes
-    (kbd "<return>") 'undo-tree-visualizer-quit)
-  )
-
-(use-package evil-collection
-  :after evil
-  :custom
-  (evil-collection-setup-minibuffer t)
-  :config
-  (evil-collection-init)
-
-  ;; Override evil-collection by removing last empty line (if exists)
-  (defun evil-collection-unimpaired-paste-above ()
-    "Paste above current line with preserving indentation."
-    (interactive)
-    (let ((indent (current-indentation))
-          (column (current-column))
-          (cleaned (replace-regexp-in-string "\n\\s-*$" "" (current-kill 0 t))))
-      (evil-insert-newline-above)
-      (indent-to indent)
-      (insert cleaned)
-      (move-to-column column)))
-
-  (defun evil-collection-unimpaired-paste-below ()
-    "Paste below current line with preserving indentation."
-    (interactive)
-    (let ((indent (current-indentation))
-          (column (current-column))
-          (cleaned (replace-regexp-in-string "\n\\s-*$" "" (current-kill 0 t))))
-      (evil-insert-newline-below)
-      (indent-to indent)
-      (insert cleaned)
-      (move-to-column column)))
-
-  ;; Make [p and ]p insert items above and below in org mode
-  (defun my/org--current-kill-trimmed ()
-    "Return the latest kill without trailing newline."
-    (string-trim-right (current-kill 0)))
-
-  (defun my/unimpaired-paste-below ()
-    "Paste below. If at an Org list item, paste as new item.
-Otherwise call `evil-collection-unimpaired-paste-below`."
-    (interactive)
-    (if (and (derived-mode-p 'org-mode) (org-at-item-p))
-        (progn
-          (end-of-line)
-          (org-insert-item)
-          (insert (my/org--current-kill-trimmed)))
-      (call-interactively #'evil-collection-unimpaired-paste-below)))
-
-  (defun my/unimpaired-paste-above ()
-    "Paste above. If at an Org list item, paste as new item.
-Otherwise call `evil-collection-unimpaired-paste-above`."
-    (interactive)
-    (if (and (derived-mode-p 'org-mode) (org-at-item-p))
-        (progn
-          (org-beginning-of-item)
-          (org-insert-item)
-          (insert (my/org--current-kill-trimmed)))
-      (call-interactively #'evil-collection-unimpaired-paste-above)))
-
-  (evil-collection-define-key 'normal 'evil-collection-unimpaired-mode-map
-    (kbd "]p") 'my/unimpaired-paste-below
-    (kbd "[p") 'my/unimpaired-paste-above)
-
-  ;; Swap ; & :
-  ;; evil-collectin-swap-key doesn't make the rebinding in minibuffer work
-  (evil-collection-translate-key nil 'evil-motion-state-map
-    ";" ":"
-    ":" ";")
-
-  ;; Trigger the background theme
-  (defun my/trigger-theme ()
-    (interactive)
-    (if (eq (car custom-enabled-themes) 'modus-operandi-tinted)
-        (load-theme 'modus-vivendi-tinted :no-confirm)
-      (load-theme 'modus-operandi-tinted :no-confirm))
-
-    (my/update-org-level-face)
-    )
-
-  (evil-collection-define-operator-key 'yank 'global-map
-    "ob" #'my/trigger-theme
-    "ow" #'visual-line-mode
-    )
-
-  (dolist (map '( minibuffer-local-map
-                  minibuffer-local-ns-map
-                  minibuffer-local-completion-map
-                  minibuffer-local-must-match-map
-                  minibuffer-local-isearch-map
-                  evil-ex-completion-map
-                  ))
-
-    (evil-collection-define-key 'insert map
-      (kbd "<escape>") 'abort-recursive-edit
-      (kbd "C-p") 'previous-line-or-history-element
-      (kbd "C-n") 'next-line-or-history-element
-      (kbd "C-.") 'embark-act
-      )
-    )
-  )
-
+    (add-hook 'completion-at-point-functions #'my/org-headline-link-capf -90 t))
+  :hook (org-mode . my/org-link-capf-setup))
 ;; }}}
-;; Git {{{
-;; If visited file is a symbolic link to a file under VC, visit the real file
-(setq vc-follow-symlinks t)
 
-;; Traverse file changes in git
-(use-package git-timemachine
-  :after (evil-collection magit) ;; Load after magit, because git-timemachine needs llama pkg which is needed by magit
-  :config
-  (evil-define-minor-mode-key 'normal 'git-timemachine-mode (kbd "C-n") 'git-timemachine-show-next-revision)
-  (evil-define-minor-mode-key 'normal 'git-timemachine-mode (kbd "C-p") 'git-timemachine-show-previous-revision)
-  )
-
-(use-package browse-at-remote)
-(use-package git-gutter
-  :custom
-  (git-gutter:update-interval 2)
-  :config
-  (dolist (mode '(prog-mode-hook
-                  conf-mode-hook))
-    (add-hook mode 'git-gutter-mode))
-
-  (evil-collection-define-key 'normal 'global-map
-    (kbd "[g") 'git-gutter:previous-hunk
-    (kbd "]g") 'git-gutter:next-hunk)
-
-  (custom-set-variables
-   '(git-gutter:visual-line t)
-   '(git-gutter:window-width 1))
-  )
-(use-package git-modes)
-
-(use-package magit
-  :after (evil-collection nerd-icons)
-  :custom
-  (evil-collection-magit-use-y-for-yank t)
-  (magit-format-file-function #'magit-format-file-nerd-icons)
-  ;; Disabled because of a bug
-  (evil-collection-magit-want-horizontal-movement t)
-  ;; Update return in repo list, should be done after evil-collection
-  (magit-display-buffer-function #'magit-display-buffer-same-window-except-diff-v1)
-  (magit-repository-directories '(("$DOTFILES_DIR" . 0)))
-  :config
-
-  ;; Use External pinetry program to run pinentry
-  (setenv "PINENTRY_USER_DATA" "gnome")
-
-  (evil-define-key 'normal magit-status-mode-map
-    (kbd "?") 'evil-search-backward
-    (kbd "<return>") 'my/vil-diff-visit-file)
-
-  ;; Open file using nvim
-  (defun my/vil-diff-visit-file (file &optional other-window)
-    (interactive (list (magit-file-at-point t t) current-prefix-arg))
-    (start-process-shell-command "Start default application" nil (concat (getenv "EDITOR_GUI") " " file nil))
-    )
-
-  (defun my/magit-synced ()
-    "Align the current repo's HEAD with origin, without touching files, then open Magit."
-    (interactive)
-    (let ((default-directory (or (locate-dominating-file default-directory ".git")
-                                 (user-error "Not inside a git repo"))))
-      (call-process "git" nil nil nil "fetch" "-q" "origin")
-      (call-process "git" nil nil nil "reset" "-q" "origin/main")
-      (magit-status-setup-buffer default-directory)))
-  )
-
-;; Doesn't work
-(use-package magit-delta
-  :disabled
-  :hook (magit-mode . magit-delta-mode))
-;; }}}
-;; LateX {{{
-;; \alpha -> α
-(setq org-pretty-entities t)
-(setq org-pretty-entities-include-sub-superscripts nil)
-
-(use-package laas
-  :hook ((LaTeX-mode . laas-mode)
-         (org-mode . laas-mode))
-  :config
-  (defun my/aas-wordish-char-p (ch)
-    (and ch (memq (char-syntax ch) '(?w ?_))))
-
-  (defun my/nonmath-standalone-dm-p ()
-    "Expand only when the key is exactly \"dm\" as a standalone token, outside math."
-    (and (not (texmathp))
-         ;; point is at *start* of the key when :cond runs
-         (string= aas-transient-snippet-key "dm")
-         (looking-at "dm")
-         ;; require boundary before
-         (not (my/aas-wordish-char-p (char-before)))
-         ;; require boundary after
-         (not (my/aas-wordish-char-p
-               (save-excursion
-                 (forward-char (length aas-transient-snippet-key))
-                 (char-after))))))
-
-  (aas-set-snippets 'laas-mode
-    ;; set condition!
-    ;; :cond #'my/tex-nonmathp
-    :cond #'my/nonmath-standalone-dm-p
-    "dm" '(yas "\\[
-                                   `(save-excursion (previous-line)(make-string (current-indentation) ?\s))`$0
-                                \\] ")
-    :cond #'texmathp ; expand only while in math
-    "t=" "\\triangleq"
-    "Sum" '(yas "\\sum\\limits_{$1}^{$2} $0")
-    "Prod" '(yas "\\prod\\limits_{$1}^{$2} $0")
-    ;; add accent snippets
-    :cond #'laas-object-on-left-condition
-    "qq" (lambda () (interactive) (laas-wrap-previous-object "sqrt")))
-  )
-
-;; Used to insert latex environments and math templates
-;; Previewing Latex fragments
-(use-package cdlatex
-  :hook (org-mode . org-cdlatex-mode)
-  :config
-  ;; Navigation & inserting latex env and templates using C-j
-  (evil-define-key 'insert org-cdlatex-mode-map (kbd "C-j") 'cdlatex-tab)
-
-  ;; Increase size of LaTeX fragments
-  (plist-put org-latex-preview-appearance-options :zoom 1.25)
-
-  ;; Make inline math size bigger
-  (setq org-latex-preview-preamble
-        (concat org-latex-preview-preamble
-                "\n\\everymath{\\displaystyle}"))
-
-  (setq
-   cdlatex-math-symbol-alist
-   '( ;; adding missing functions to 3rd level symbols
-     (?2    ("^2"           "\\sqrt{?}"     ""     ))
-     (?3    ("^3"           "\\sqrt[3]{?}"  ""     ))
-     (?F    ("\\Phi"))
-     (?.    ("\\cdot" "\\dots"))
-     (?:    ("\\vdots" "\\ddots"))
-     (?*    ("\\times" "\\star" "\\ast")))
-   cdlatex-math-modify-alist
-   '(
-     (?b "\\bm" "\\textbf" t nil nil)
-     (?B "\\mathbb" nil t nil)
-     ))
-
-  ;; Insert $$ when using cdlatex-math-symbol by overriding org--math-p behavior that makes it get ignored
-  (defun my/update-command-name (orig-fun &rest args)
-    ;; If it's before a dollar, it's in LaTeX fragment
-    (if (eq (following-char) ?$) t
-      (let ((this-command "random-command"))
-        (apply orig-fun args)))
-    )
-  (advice-add 'org--math-p :around #'my/update-command-name)
-  )
-
-(use-package evil-tex
-  ;; Needed otherwise package throws an error: AUCTeX-version variable is void
-  :requires (auctex)
-  :after (:any org latex)
-  :hook ((org-mode . evil-tex-mode)
-         (LaTeX-mode . evil-tex-mode)
-         )
-  :config
-  (evil-tex-bind-to-cdlatex-accents-map '(("b" . "bm") ("t" . "text")))
-  )
-
-(use-package latex
-  :straight nil
-  :ensure nil
-  :after tex
-  :config
-  (defun my/setup-latex-mode ()
-    (setq server-name "latex-mode")
-    (load "server")
-    (unless (server-running-p) (server-start))
-    )
-  ;; TODO: Server problems
-  (add-hook 'LaTeX-mode-hook 'TeX-source-correlate-mode)
-  ;; Don't start it up, because it overrides org if a latex file is opened
-  ;; (add-hook 'LaTeX-mode-hook #'my/setup-latex-mode)
-  (add-hook 'LaTeX-mode-hook 'turn-on-cdlatex)
-  (add-hook 'LaTeX-mode-hook 'prettify-symbols-mode)
-  (setq TeX-PDF-mode t
-        TeX-source-correlate-mode t
-        ;; TeX-source-correlate-method 'synctex
-        TeX-source-correlate-start-server t
-        TeX-output-dir "./tex_output"
-        TeX-auto-save t
-        TeX-parse-self t
-        TeX-electric-escape nil
-        TeX-error-overview-open-after-TeX-run nil
-        LaTeX-command "latex -synctex=1")
-
-  (setq-default TeX-output-dir "./tex_output")
-  (add-to-list 'TeX-expand-list
-	             '("%sn" (lambda () server-name)))
-
-  (add-to-list 'TeX-view-program-list
-	             '("Zathura"
-	               ("zathura %o"
-		              (mode-io-correlate " --synctex-forward %n:0:\"%b\" -x \"emacsclient --socket-name=%sn +%{line} %{input}\""))
-	               "zathura"))
-
-  (add-to-list 'TeX-view-program-selection
-               '(output-pdf "Zathura"))
-  )
-
-(use-package auctex
-  :straight nil
-  :config
-  (fmakunbound 'ConTeXt-mode)
-  )
-;; }}}
-;; Org {{{
-(defun my/org-mode-setup ()
-  "Setup after org-mode is loaded"
-  ;; Indent headlines
-  (org-indent-mode)
-  ;; Automatically break lines
-  (auto-fill-mode)
-  ;; Remove number lines to the right
-  (display-line-numbers-mode 0)
-  )
-
+;;;; Images {{{
 (use-package org
+  :ensure nil
   :defer t
-  :hook ((org-mode . my/org-mode-setup))
   :custom
-  (org-directory my/notes-dir)
-  (org-ellipsis " ▾")
-  (org-hide-emphasis-markers t "Hide symbols")
-  (org-default-notes-file (concat my/notes-dir "/capture.org"))
-  (org-startup-folded 'content)
-  (org-startup-folded t)
-  (org-cycle-include-plain-lists 'integrate "Keep items folded when cycling")
-  (org-enforce-todo-dependencies t)
-  (org-cycle-separator-lines -1  "No empty lines needed to fold subtrees")
-  ;; Padding
-  (line-spacing 0.05)
-  ;; Hide title in the header
-  (org-hidden-keywords '(title))
+  (org-link-abbrev-alist `(("img" . ,(concat my/notes-dir "images/%s")))) ; [[img:NAME]]
+  (org-image-actual-width nil)          ; use ATTR_ORG, then the original size
+  (org-attach-auto-tag nil)
+  :preface
+  (defun my/org-yank-image-as-img-link (mimetype data)
+    "Save clipboard image DATA where an img: link points, and insert that link.
+The location comes from the \"img\" entry in `org-link-abbrev-alist'."
+    (let* ((ext  (pcase (cadr (split-string (symbol-name mimetype) "/"))
+                   ("jpeg" "jpg")
+                   (e e)))
+           (base (format-time-string "%Y%m%d_%H%M%S"))
+           (name (concat base "." ext))
+           (path (lambda (n) (expand-file-name (org-link-expand-abbrev (concat "img:" n)))))
+           (n 1))
+      ;; Avoid clobbering if two pastes happen within the same second.
+      (while (file-exists-p (funcall path name))
+        (setq name (format "%s_%d.%s" base n ext)
+              n (1+ n)))
+      (make-directory (file-name-directory (funcall path name)) t)
+      (with-temp-file (funcall path name)
+        (set-buffer-multibyte nil)
+        (setq buffer-file-coding-system 'binary)
+        (insert data))
+      (insert (format "[[img:%s]]" name))))
+
+  (defun my/org-register-img-yank-handler ()
+    ;; Same regexp as Org's own handler, so this one replaces it in the buffer.
+    (yank-media-handler "image/.*" #'my/org-yank-image-as-img-link))
+
+  (add-hook 'org-mode-hook #'my/org-register-img-yank-handler)
+
+  ;; Clipboard check
+  (defun my/org-clipboard-has-image-p ()
+    "Non-nil if the system clipboard currently offers an image."
+    (let ((targets (ignore-errors (gui-get-selection 'CLIPBOARD 'TARGETS))))
+      (and targets
+           (seq-some (lambda (tgt)
+                       (string-prefix-p "image/" (symbol-name tgt)))
+                     targets))))
+
+  (defun my/evil-org-paste-image (orig-fn after count &optional register &rest args)
+    "In Org buffers, paste an image with `yank-media' if the clipboard has one.
+AFTER non-nil means paste after the cursor (like `p')."
+    (if (and (derived-mode-p 'org-mode)
+             (memq register '(nil ?+ ?*))
+             (my/org-clipboard-has-image-p))
+        (progn
+          (when (and after (not (eolp)))
+            (forward-char))
+          (yank-media))
+      (apply orig-fn count register args)))
+
+  (defun my/evil-paste-after-a (orig-fn &rest args)
+    (apply #'my/evil-org-paste-image orig-fn t args))
+
+  (defun my/evil-paste-before-a (orig-fn &rest args)
+    (apply #'my/evil-org-paste-image orig-fn nil args))
+
+  (defun my/org-image-width ()
+    "Insert (or jump to) #+ATTR_ORG :width above the image link on this line,
+and select the width value."
+    (interactive)
+    (unless (save-excursion
+              (forward-line 0)
+              (re-search-forward org-link-bracket-re (line-end-position) t))
+      (user-error "No image link on this line"))
+    (let ((indent (current-indentation)) beg end)
+      (forward-line 0)
+      (if (save-excursion
+            (and (zerop (forward-line -1))
+                 (looking-at "[ \t]*#\\+ATTR_ORG:.*:width[ \t]+\\([0-9]+\\)")))
+          ;; Already has a width: select it.
+          (setq beg (match-beginning 1) end (match-end 1))
+        ;; Insert a new attribute line, matching the link's indentation.
+        (insert (make-string indent ?\s) "#+ATTR_ORG: :width 400\n")
+        (setq end (1- (point)) beg (- end 3)))
+      (if (bound-and-true-p evil-local-mode)
+          (progn (goto-char beg)
+                 (evil-visual-char)
+                 (goto-char (1- end)))   ; evil visual is inclusive
+        (goto-char end)
+        (push-mark beg t t))))
+
+  (defun my/org-img-dir ()
+    "Directory that img: links point to, from `org-link-abbrev-alist'."
+    (file-name-directory (expand-file-name (org-link-expand-abbrev "img:x"))))
+
+  (defun my/org-referenced-images ()
+    "Return a hash table of every name used in an img: link under `my/notes-dir'."
+    (let ((refs (make-hash-table :test #'equal))
+          (files (directory-files-recursively
+                  (expand-file-name my/notes-dir)
+                  "\\.org\\(_archive\\)?\\'" nil
+                  ;; Skip hidden directories such as .git
+                  (lambda (d) (not (string-prefix-p "." (file-name-nondirectory d)))))))
+      (with-temp-buffer
+        (dolist (f files)
+          (erase-buffer)
+          (insert-file-contents f)
+          (goto-char (point-min))
+          (while (re-search-forward "\\[\\[img:\\([^]]+\\)\\]" nil t)
+            (puthash (match-string 1) t refs))))
+      refs))
+
+  (defun my/org-clean-unused-images ()
+    "Delete images in the img: directory that no Org file links to.
+Shows the list and asks before deleting. Files go to the system trash."
+    (interactive)
+    ;; Links that exist only in unsaved buffers would otherwise be missed.
+    (save-some-buffers nil (lambda () (derived-mode-p 'org-mode)))
+    (let* ((dir (my/org-img-dir))
+           (refs (my/org-referenced-images))
+           (unused (seq-remove
+                    (lambda (f)
+                      (or (gethash (file-relative-name f dir) refs)
+                          (string-prefix-p "." (file-name-nondirectory f))))
+                    (directory-files-recursively dir ""))))
+      (if (null unused)
+          (message "No unused images in %s" dir)
+        (with-output-to-temp-buffer "*Unused images*"
+          (dolist (f unused)
+            (princ (concat (file-relative-name f dir) "\n"))))
+        (if (yes-or-no-p (format "Move %d unused image(s) to trash? " (length unused)))
+            (let ((delete-by-moving-to-trash t))
+              (dolist (f unused) (delete-file f t))
+              (message "Moved %d image(s) to trash" (length unused)))
+          (message "Nothing deleted")))))
+  :hook (org-mode . my/org-register-img-yank-handler)
   :config
-  (use-package helm)
-  (use-package helm-org)
-  (use-package avy)
-  (use-package org-ql) ;; Needed by org-sidebar
-  (use-package org-sidebar)
-  (require 'ol-man)
-  (require 'my-nodes) ;; Utility functions
+  ;; p and P paste an image if the clipboard holds one
+  (advice-add 'evil-paste-after :around #'my/evil-paste-after-a)
+  (advice-add 'evil-paste-before :around #'my/evil-paste-before-a)
+  (evil-define-key 'normal org-mode-map (kbd "zI") #'my/org-image-width))
+;; }}}
 
-  (use-package universal-sidecar
-    :ensure t
-    :after org
-    :init
-    (setq universal-sidecar-enable-timer nil)
-    :config
-    (universal-sidecar-insinuate)
-
-    ;; Never build the sidecar for minibuffers or non-file buffers
-    (add-hook 'universal-sidecar-ignore-buffer-functions
-              (lambda (buf) (or (minibufferp buf) (not (buffer-file-name buf)))))
-
-    ;; Immediate refresh on buffer/window change, debounced so a burst of
-    ;; events (window setup, display-buffer, etc.) causes only one refresh.
-    (defvar my/sidecar--refresh-timer nil)
-
-    (defun my/sidecar-refresh ()
-      (setq my/sidecar--refresh-timer nil)
-      (unless (or (active-minibuffer-window)
-                  (string-match-p "\\*sidecar\\*" (buffer-name)))
-        (universal-sidecar-refresh)))
-
-    (defun my/sidecar-refresh-soon (&rest _)
-      (when (timerp my/sidecar--refresh-timer)
-        (cancel-timer my/sidecar--refresh-timer))
-      (setq my/sidecar--refresh-timer
-            (run-with-timer 0.1 nil #'my/sidecar-refresh)))
-
-    (add-hook 'window-buffer-change-functions #'my/sidecar-refresh-soon)
-    (add-hook 'window-selection-change-functions #'my/sidecar-refresh-soon)
-    )
-
-  ;; Add link types
-  ;; [[doc:NAME::PAGE][Title]]   -> open_document NAME PAGE
-  ;; [[web:URL::POSITION][Title]] -> open_webpage URL POSITION
-  ;;   POSITION is 7100 (pixels), 43% or text to search for; it is optional.
+;;;; Opening links and files {{{
+;; [[doc:NAME::PAGE][Title]]    -> open_document NAME PAGE
+;; [[web:URL::POSITION][Title]] -> open_webpage URL POSITION
+;;   POSITION is 7100 (pixels), 43% or text to search for; it is optional.
+(use-package ol
+  :ensure nil
+  :defer t
+  :preface
   (defun my/link-split (path)
     "Split PATH at the first \"::\" after any \"://\" into (TARGET POSITION)."
     (let ((start (if (string-match "://" path) (match-end 0) 0)))
@@ -1476,68 +1507,27 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
     (apply #'start-process program nil program
            (delq nil (delete "" (my/link-split path)))))
 
+  (defun my/link-web-export (path desc backend _)
+    "Export a web: link as an ordinary hyperlink, without the position."
+    (let ((url (car (my/link-split path))))
+      (pcase backend
+        ('html (format "<a href=\"%s\">%s</a>" url (or desc url)))
+        ('latex (format "\\href{%s}{%s}" url (or desc url)))
+        ('md (format "[%s](%s)" (or desc url) url))
+        (_ url))))
+  :config
   (org-link-set-parameters
    "doc"
    :follow (lambda (path _) (my/link-run "open_document" path)))
-
   (org-link-set-parameters
    "web"
    :follow (lambda (path _) (my/link-run "open_webpage" path))
-   ;; Export as an ordinary hyperlink, without the position.
-   :export (lambda (path desc backend _)
-             (let ((url (car (my/link-split path))))
-               (pcase backend
-                 ('html (format "<a href=\"%s\">%s</a>" url (or desc url)))
-                 ('latex (format "\\href{%s}{%s}" url (or desc url)))
-                 ('md (format "[%s](%s)" (or desc url) url))
-                 (_ url)))))
+   :export #'my/link-web-export))
 
-  (use-package org-link-maint
-    :straight nil
-    :after (org consult)
-    :custom
-    (org-link-maint-command-link-types '(("doc" . "open_document")))
-    (org-link-maint-orphan-exclude-directories (list my/papers-notes-dir))
-    (org-link-maint-notify 'always) ;; Notify on all issues
-    (org-link-maint-background-idle nil)
-    :config (org-link-maint-mode 1) ;; Shows broken links
-    )
-
-  (use-package org-backlinks
-    :straight nil                                             ; local file, don't fetch
-    :after (org consult universal-sidecar)
-    :config
-    (add-to-list 'universal-sidecar-sections 'org-custom-id-backlinks-section))
-
-  ;; C-v C-x M-v bindings in consult
-  (use-package my-open-elsewhere
-    :straight nil
-    :config
-    (dolist (cmd '(my/org-backlinks my/org-forward-links my/consult-org-agenda-by-priority my/consult-org-agenda-by-schedule))
-      (add-to-list 'my/open-elsewhere-commands cmd))
-    (my/open-elsewhere-global-mode 1)
-    (with-eval-after-load 'embark
-      (require 'my-open-elsewhere-embark))
-    )
-
-  (use-package org-forwardlinks
-    :straight nil                                             ; local file, don't fetch
-    :after (org consult universal-sidecar)
-    :custom
-    (my/org-fl-consult-jump 'source) ; Can show target too
-    :config
-    (add-to-list 'universal-sidecar-sections 'org-forward-links-section t))
-
-  (use-package org-links-embark
-    :straight nil
-    :after (embark org-backlinks org-forwardlinks))
-
-  (use-package org-citar-links
-    :straight nil
-    :after (citar org-backlinks)
-    :config
-    (add-to-list 'universal-sidecar-sections 'org-citar-section t))
-
+(use-package org
+  :ensure nil
+  :defer t
+  :preface
   (defun my/org-open-in-terminal-editor (file &optional link)
     "Open FILE in $EDITOR inside a detached $TERMINAL, jumping to ::LINE if given."
     (let* ((path (expand-file-name file))
@@ -1552,96 +1542,484 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
              (append (split-string-shell-command editor)
                      (when line (list (concat "+" line)))
                      (list path)))))
-
-  ;; Use mailcap software for power point files
+  :config
   (setq org-file-apps
         '(("\\.org\\'" . emacs)
           ("\\.pptx\\'" . system)
           ("\\.pdf::\\([0-9]+\\)\\'" . "zathura --page=%1 %s")
           ("\\.pdf\\'" . "xdg-open %s")
-          (directory   . emacs)          ; keep dired for directory links
-          (t           . my/org-open-in-terminal-editor)))
-  (setf (alist-get 'system org-file-apps-gnu) "xdg-open %s")
+          (directory . emacs)
+          (t . my/org-open-in-terminal-editor)))
+  (setf (alist-get 'system org-file-apps-gnu) "xdg-open %s"))
+;; }}}
 
-  (defun my/update-org-level-face ()
-    (dolist (face '((org-level-1 . 1.25)
-                    (org-level-2 . 1.15)
-                    (org-level-3 . 1.05)
-                    (org-level-4 . 1.1)
-                    (org-level-5 . 1.1)
-                    (org-level-6 . 1.1)
-                    (org-level-7 . 1.1)
-                    (org-level-8 . 1.1)))
-      (set-face-attribute (car face) nil :font my/default-font :weight 'bold :height (cdr face))))
-  (my/update-org-level-face)
+;;;; Link previews {{{
+;; org-link-beautify needs it
+(use-package org-tempo
+  :ensure nil
+  :after org
+  :config
+  (dolist (template '(("shell" . "src sh")
+                      ("bash" . "src bash")
+                      ("py" . "src python")
+                      ("scala" . "src scala")
+                      ("markdown" . "src markdown")
+                      ("sql" . "src sql")
+                      ("elisp" . "src emacs-lisp")
+                      ("lua" . "src lua")))
+    (add-to-list 'org-structure-template-alist template)))
 
-  ;; Doesn't work in use-package
-  (custom-set-faces
-   '(org-document-info ((t (:foreground "dark orange"))))
-   '(org-document-info-keyword ((t (:inherit (shadow fixed-pitch)))))
-   '(org-indent ((t (:inherit (org-hide fixed-pitch)))))
-   '(org-link ((t (:foreground "royal blue" :underline t))))
-   '(org-meta-line ((t (:inherit (font-lock-comment-face fixed-pitch)))))
-   '(org-property-value ((t (:inherit fixed-pitch))) t)
-   '(org-special-keyword ((t (:inherit (font-lock-comment-face fixed-pitch)))))
-   '(org-tag ((t (:inherit (shadow fixed-pitch) :weight bold :height 0.8))))
-   '(org-verbatim ((t (:inherit (shadow fixed-pitch))))))
+;; Show links as an icon and a description. Links are previewed one by one
+;; as they are displayed, which is faster than doing the whole file at once.
+(use-package org-link-beautify
+  :after (org org-tempo)
+  :demand t
+  :custom
+  (org-link-preview-include-descriptive t)
+  (org-startup-with-link-previews nil)  ; `my/org-link-preview-jit' does it
+  (org-link-descriptive nil)
+  :preface
+  ;; Preview images for files
+  (defvar my/org-link-file-preview-orig nil
+    "Original org-link-beautify :preview function for file: links.")
 
-  ;; Disabled, because #+filetags: is used to tag files
-  (setq org-use-tag-inheritance nil)
-
-  ;; Keywords
-  (setq org-todo-keywords
-        (quote ((sequence "TODO(t)" "NEXT(n)" "|" "DONE(d)")
-                (sequence "BLOCKED(b@)" "|" "CANCELED(c@/!)")
-                )))
-
-  (defface org-todo-default '((t :weight bold :inverse-video t :height 0.8)) "default face for todo keywords")
-
-  (setq
-   TODO_color "red4"
-   NEXT_color "DarkCyan"
-   BLOCKED_color "darkorange3"
-   DONE_color "forest green"
-   CANCELED_color "forest green"
-   )
-
-  (setq org-todo-keyword-faces
-        (list
-         `("TODO" :foreground ,TODO_color :inherit org-todo-default :box (:line-width 3 :color ,TODO_color))
-         `("NEXT" :foreground ,NEXT_color :inherit org-todo-default :box (:line-width 3 :color ,NEXT_color))
-         `("BLOCKED" :foreground ,BLOCKED_color :inherit org-todo-default :box (:line-width 3 :color ,BLOCKED_color))
-         `("DONE" :foreground ,DONE_color :inherit org-todo-default :box (:line-width 3 :color ,DONE_color))
-         `("CANCELED" :foreground ,CANCELED_color :inherit org-todo-default :box (:line-width 3 :color ,CANCELED_color))
-         ))
-
-  ;; Refile {{{
-(defun my/notes-files ()
-  "Return all org files under `my/notes-dir', recursively."
-  (directory-files-recursively my/notes-dir "\\`[^.#].*\\.org\\'"))
-
-(setq org-refile-use-cache t)
-
-(setq org-refile-targets
-      '((nil :maxlevel . 99)
-        (org-agenda-files :maxlevel . 99)
-        (org-buffer-list :maxlevel . 99)
-        (my/notes-files :maxlevel . 99)))
-
-;; Improves the refiling speed
-(with-eval-after-load 'org-refile
-  (require 'my-refile))
+  ;; Show preview for these files
+  (defvar my/org-link-rich-preview-regexp
+    (rx "." (or "png" "jpg" "jpeg" "gif" "svg" "webp"
+                "pdf" "epub" "mp4" "mkv" "webm" "mp3" "flac")
+        eos)
+    "File links matching this get org-link-beautify's full preview.")
 
 
-  ;; Save buffers after refiling
-  (advice-add 'org-refile :after
-              (lambda (&rest _) (org-save-all-org-buffers)))
+  (defun my/org-link-file-preview (ov path link)
+    "Native Org preview for images, beautify for other media, icon + description otherwise.
+Plain (unbracketed) links are left as raw text."
+    (unless (eq (org-element-property :format link) 'plain)
+      (cond
+       ;; Images: Org's own handler (respects `org-image-actual-width')
+       ((string-match-p (image-file-name-regexp) path)
+        (org-link-preview-file ov path link))
+       ;; PDFs, video, audio...: org-link-beautify's handler
+       ((and my/org-link-file-preview-orig
+             (string-match-p my/org-link-rich-preview-regexp (downcase path)))
+        (funcall my/org-link-file-preview-orig ov path link))
+       ;; Everything else: icon + description
+       (t
+        (let* ((file (expand-file-name path))
+               (icon (cond
+                      ((file-directory-p file) (nerd-icons-icon-for-dir file))
+                      ((and (file-executable-p file) (not (file-name-extension file)))
+                       (nerd-icons-codicon "nf-cod-terminal"))
+                      (t (nerd-icons-icon-for-file file))))
+               (cb (org-element-property :contents-begin link))
+               (ce (org-element-property :contents-end link))
+               (desc (if (and cb ce)
+                         (buffer-substring-no-properties cb ce)
+                       (let ((opt (org-element-property :search-option link)))
+                         (concat (abbreviate-file-name path)
+                                 (when opt (concat "::" opt)))))))
+          (overlay-put ov 'display
+                       (concat icon " " (propertize desc 'face 'org-link)))
+          t)))))
 
-  (setq org-refile-use-outline-path 'file      ;; Allow files in refiling candidates
-        org-outline-path-complete-in-steps nil ;; Don't remove headings
-        org-refile-allow-creating-parent-nodes 'confirm ;; Add a new parent header to the refiled header
-        )
+  (defun my/org-refresh-image-previews ()
+    "Re-preview only image links; leave beautified links untouched."
+    (when org-link-preview-overlays
+      (dolist (ov (copy-sequence org-link-preview-overlays))
+        (when (and (overlay-buffer ov)
+                   (eq (car-safe (overlay-get ov 'display)) 'image))
+          (let ((b (overlay-start ov))
+                (e (overlay-end ov)))
+            (image-flush (overlay-get ov 'display)) ; reload from disk
+            (delete-overlay ov)
+            (org-link-preview-region t nil b e)))))
+    nil) ; nil so C-c C-c still does its normal job
 
+  (defun my/org-link-preview-guard (ov after &rest _)
+    "Remove preview overlay OV before text is inserted at its start."
+    (unless after (delete-overlay ov)))
+
+  (defvar my/org-link-preview-max-width 90
+    "Truncate beautified link display strings longer than this.")
+
+  (defun my/org-link-truncate-display (ov)
+    "Shorten OV's display string so it stays on one screen line."
+    (let ((d (overlay-get ov 'display)))
+      (when (and (stringp d)
+                 (> (string-width d) my/org-link-preview-max-width))
+        (overlay-put ov 'help-echo d)
+        (overlay-put ov 'display
+                     (truncate-string-to-width
+                      d my/org-link-preview-max-width nil nil "…")))))
+
+  (defun my/org-internal-link-previews (beg end)
+    "Icon + description overlays for [[*heading]] and [[#custom-id]] links."
+    (save-excursion
+      (goto-char beg)
+      (while (re-search-forward org-link-bracket-re end t)
+        (let* ((mb (match-beginning 0))
+               (me (match-end 0))
+               (path (match-string-no-properties 1))
+               (desc (match-string-no-properties 2))
+               (icon (pcase (and (> (length path) 0) (aref path 0))
+                       (?* (nerd-icons-mdicon "nf-md-format_header_pound"))
+                       (?# (nerd-icons-mdicon "nf-md-pound")))))
+          (when (and icon
+                     ;; skip half-edited links that swallowed the next line
+                     (not (string-match-p "\n" (buffer-substring-no-properties mb me)))
+                     (not (seq-some (lambda (o) (overlay-get o 'my/internal-link))
+                                    (overlays-in mb me))))
+            (let ((ov (make-overlay mb me)))
+              (overlay-put ov 'my/internal-link t)
+              (overlay-put ov 'evaporate t)
+              (overlay-put ov 'display
+                           (concat icon " "
+                                   (propertize (or desc (substring path 1))
+                                               'face 'org-link)))
+              (my/org-link-truncate-display ov)
+              ;; remove the overlay when you type in front of it or edit inside it
+              (overlay-put ov 'insert-in-front-hooks (list #'my/org-link-preview-guard))
+              (overlay-put ov 'modification-hooks (list #'my/org-link-preview-guard))))))))
+
+  (defun my/org-transclude-link-previews (beg end)
+    "Preview links inside #+transclude: keywords, which Org doesn't parse as links."
+    (save-excursion
+      (goto-char beg)
+      (while (re-search-forward "^[ \t]*#\\+transclude:[ \t]*" end t)
+        (when (looking-at org-link-bracket-re)
+          (let* ((mb (match-beginning 0))
+                 (me (match-end 0))
+                 (link (save-excursion (goto-char mb) (org-element-link-parser)))
+                 (preview (and link
+                               (org-link-get-parameter
+                                (org-element-property :type link) :preview))))
+            (when (and preview
+                       (not (string-match-p "\n" (buffer-substring-no-properties mb me)))
+                       (not (seq-some (lambda (o) (overlay-get o 'my/internal-link))
+                                      (overlays-in mb me))))
+              (let ((ov (make-overlay mb me)))
+                (overlay-put ov 'my/internal-link t) ; reuse: toggle + dedupe logic
+                (overlay-put ov 'evaporate t)
+                (overlay-put ov 'insert-in-front-hooks (list #'my/org-link-preview-guard))
+                (overlay-put ov 'modification-hooks (list #'my/org-link-preview-guard))
+                (unless (funcall preview ov (org-element-property :path link) link)
+                  (delete-overlay ov)))))))))
+
+  (defun my/org-link--preview-span (mb me)
+    "Ensure the link at MB..ME has exactly one preview covering it.
+Delete leftover previews from half-edited links inside the span."
+    (let (exact)
+      (dolist (o (overlays-in mb me))
+        (when (and (or (overlay-get o 'org-image-overlay)
+                       (memq o org-link-preview-overlays))
+                   (/= (overlay-start o) (overlay-end o)))
+          (if (and (= (overlay-start o) mb) (= (overlay-end o) me))
+              (setq exact t)
+            (delete-overlay o))))
+      (unless exact
+        (org-link-preview-region t nil mb me))))
+
+  (defun my/org-link-preview-jit (beg end)
+    "Preview Org links on the lines covering BEG..END when jit-lock fontifies them."
+    (when (derived-mode-p 'org-mode)
+      (condition-case err
+          (save-excursion
+            (let ((lbeg (progn (goto-char beg) (line-beginning-position)))
+                  (lend (progn (goto-char end) (line-end-position))))
+              (when (< lbeg lend)
+                ;; Only preview links that don't have a preview yet
+                (goto-char lbeg)
+                (while (re-search-forward org-link-any-re lend t)
+                  (let ((mb (match-beginning 0))
+                        (me (match-end 0)))
+                    (my/org-link--preview-span mb me)
+                    (goto-char me)))
+                (when (bound-and-true-p org-link-beautify-mode)
+                  (my/org-internal-link-previews lbeg lend)
+                  (my/org-transclude-link-previews lbeg lend))
+                (dolist (ov (overlays-in lbeg lend))
+                  (when (memq ov org-link-preview-overlays)
+                    (if (save-excursion
+                          (goto-char (overlay-start ov))
+                          (search-forward "\n" (overlay-end ov) t))
+                        (delete-overlay ov)
+                      (my/org-link-truncate-display ov)
+                      (unless (overlay-get ov 'insert-in-front-hooks)
+                        (overlay-put ov 'insert-in-front-hooks
+                                     (list #'my/org-link-preview-guard)))))))))
+        (error (message "[preview-jit] error: %S" err)))))
+
+  (defun my/org-link-preview-postprocess (&rest _)
+    "Truncate and guard link previews after Org creates them."
+    (dolist (buf (buffer-list))
+      (with-current-buffer buf
+        (when (and (derived-mode-p 'org-mode) org-link-preview-overlays)
+          (dolist (ov org-link-preview-overlays)
+            (when (overlay-buffer ov)
+              (my/org-link-truncate-display ov)
+              (unless (overlay-get ov 'insert-in-front-hooks)
+                (overlay-put ov 'insert-in-front-hooks
+                             (list #'my/org-link-preview-guard)))))))))
+
+  (defun my/org-link-beautify-toggle ()
+    "Keep custom previews in sync with `org-link-beautify-mode'."
+    (when org-link-beautify-mode
+      ;; Enabling the mode resets this
+      (setq my/org-link-file-preview-orig (org-link-get-parameter "file" :preview))
+      (org-link-set-parameters "file" :preview #'my/org-link-file-preview))
+    (dolist (buf (buffer-list))
+      (with-current-buffer buf
+        (when (derived-mode-p 'org-mode)
+          (save-restriction
+            (widen)
+            (if org-link-beautify-mode
+                (progn
+                  (my/org-internal-link-previews (point-min) (point-max))
+                  (my/org-transclude-link-previews (point-min) (point-max)))
+              (remove-overlays (point-min) (point-max) 'my/internal-link t)))))))
+
+  (defun my/org-link-icon (_ov _path link)
+    "Return custom icons for some link types, nil for the rest."
+    (let ((path (org-element-property :path link)))
+      (pcase (org-element-property :type link)
+        ("tb"           (nerd-icons-flicon "nf-linux-thunderbird"))
+        ("gls"          (nerd-icons-mdicon "nf-md-book_search"))
+        ;; Strip "::44" so the extension decides the icon (pdf, epub, djvu...)
+        ("doc"          (nerd-icons-icon-for-file (car (split-string path "::"))))
+        ;; Site icon for GitHub, YouTube, etc., a generic one otherwise
+        ("web"          (nerd-icons-icon-for-url (car (split-string path "::")))))))
+
+  (defun my/org-link-open-thunderbird (message-id &rest _)
+    "Open the email with MESSAGE-ID in Thunderbird."
+    (start-process "thunderbird" nil "thunderbird" "-mail" (concat "mid:" message-id))
+    (start-process "bash" nil "bash" "-ic" "thunderbird"))
+
+  (defun my/org-link-preview-jit-setup ()
+    (jit-lock-register #'my/org-link-preview-jit))
+
+  (defun my/org-agenda-descriptive-links ()
+    (setq-local org-link-descriptive t))
+  :hook ((org-mode . my/org-link-preview-jit-setup)
+         (org-agenda-mode . my/org-agenda-descriptive-links))
+  :config
+  ;; Before enabling the mode, which only handles the link types it finds
+  (org-link-set-parameters "tb" :follow #'my/org-link-open-thunderbird)
+  (add-hook 'org-link-beautify-mode-hook #'my/org-link-beautify-toggle)
+  (advice-add 'org-link-beautify--return-icon :before-until #'my/org-link-icon)
+  ;; No thumbnails for PDFs
+  (advice-add 'org-link-beautify-preview-file-pdf :override #'org-link-beautify-iconify)
+  (advice-add 'org-link-preview--process-queue :after #'my/org-link-preview-postprocess)
+  (add-hook 'org-ctrl-c-ctrl-c-hook #'my/org-refresh-image-previews)
+  (org-link-beautify-mode 1))
+;; }}}
+
+;;;; Tables {{{
+(use-package textui
+  :ensure (:host github :repo "yibie/textui")
+  :defer t)
+
+(use-package org-table-widget
+  :ensure (:host github :repo "yibie/org-table-widget")
+  :hook (org-mode . org-table-widget-mode)
+  :config
+  ;; Own libraries
+  (setq my/org-table-widget-max-column-width 80
+        org-table-widget-link-beautify-images t)
+  (require 'org-table-widget-max-width)
+  (require 'org-table-widget-link-beautify))
+;; }}}
+
+;;;; Sidecar and own link packages {{{
+;; The packages with :ensure nil are in lisp/
+(use-package universal-sidecar
+  :after org
+  :custom (universal-sidecar-enable-timer nil)
+  :preface
+  (defvar my/sidecar--refresh-timer nil)
+
+  (defun my/sidecar-possible-p (&rest _)
+    "Return non-nil if the selected frame can have a sidecar."
+    (frame-parameter nil 'window-id))
+
+  (defun my/sidecar-ignore-buffer-p (buf)
+    "Never build the sidecar for minibuffers or buffers without a file."
+    (or (minibufferp buf) (not (buffer-file-name buf))))
+
+    (defun my/sidecar-refresh ()
+      (setq my/sidecar--refresh-timer nil)
+      (unless (or (active-minibuffer-window)
+                  (string-match-p "\\*sidecar\\*" (buffer-name)))
+        (universal-sidecar-refresh)))
+
+    (defun my/sidecar-refresh-soon (&rest _)
+      (when (timerp my/sidecar--refresh-timer)
+        (cancel-timer my/sidecar--refresh-timer))
+      (setq my/sidecar--refresh-timer
+            (run-with-timer 0.1 nil #'my/sidecar-refresh)))
+  :config
+  ;; Terminal frames have no window ID, which the sidecar is named after
+  (advice-add 'universal-sidecar-refresh :before-while #'my/sidecar-possible-p)
+  (universal-sidecar-insinuate)
+  (add-hook 'universal-sidecar-ignore-buffer-functions #'my/sidecar-ignore-buffer-p)
+  ;; Refresh when the buffer or window changes. The short delay turns a burst
+  ;; of events into one refresh.
+  (add-hook 'window-buffer-change-functions #'my/sidecar-refresh-soon)
+  (add-hook 'window-selection-change-functions #'my/sidecar-refresh-soon))
+
+(use-package my-nodes
+  :ensure nil
+  :after org)
+
+;; Show broken links
+(use-package org-link-maint
+  :ensure nil
+  :after (org consult)
+  :custom
+  (org-link-maint-command-link-types '(("doc" . "open_document")))
+  (org-link-maint-orphan-exclude-directories (list my/papers-notes-dir))
+  (org-link-maint-notify 'always)
+  (org-link-maint-background-idle nil)
+  :config (org-link-maint-mode 1))
+
+(use-package org-backlinks
+  :ensure nil
+  :after (org consult universal-sidecar)
+  :config (add-to-list 'universal-sidecar-sections 'org-custom-id-backlinks-section))
+
+(use-package org-forwardlinks
+  :ensure nil
+  :after (org consult universal-sidecar)
+  :custom (my/org-fl-consult-jump 'source) ; or target
+  :config (add-to-list 'universal-sidecar-sections 'org-forward-links-section t))
+
+(use-package org-links-embark
+  :ensure nil
+  :after (embark org-backlinks org-forwardlinks))
+
+(use-package org-citar-links
+  :ensure nil
+  :after (citar org-backlinks)
+  :config (add-to-list 'universal-sidecar-sections 'org-citar-section t))
+
+;; C-v, C-x and M-v open a Consult candidate in a split or frame
+(use-package my-open-elsewhere
+  :ensure nil
+  :after (org consult)
+  :config
+  (dolist (cmd '(my/org-backlinks
+                 my/org-forward-links
+                 my/consult-org-agenda-by-priority
+                 my/consult-org-agenda-by-schedule))
+    (add-to-list 'my/open-elsewhere-commands cmd))
+  (my/open-elsewhere-global-mode 1)
+  (with-eval-after-load 'embark
+    (require 'my-open-elsewhere-embark)))
+;; }}}
+
+;;;; Refile and archive {{{
+(use-package org-refile
+  :ensure nil
+  :after org                            ; the functions below bind its variables
+  :custom
+  (org-refile-use-cache t)
+  (org-refile-targets '((nil :maxlevel . 99)
+                        (org-agenda-files :maxlevel . 99)
+                        (org-buffer-list :maxlevel . 99)
+                        (my/notes-files :maxlevel . 99)))
+  (org-refile-use-outline-path 'file)   ; allow whole files as targets
+  (org-outline-path-complete-in-steps nil)
+  (org-refile-allow-creating-parent-nodes 'confirm)
+  :preface
+  (defun my/notes-files ()
+    "Return all org files under `my/notes-dir', recursively."
+    (directory-files-recursively my/notes-dir "\\`[^.#].*\\.org\\'"))
+
+  (defun my/org-refile-save (&rest _)
+    "Save all Org buffers after refiling."
+    (org-save-all-org-buffers))
+
+  (defun my/org-refile-read-target (&optional prompt)
+    "Read a refile target with consult preview.
+Return it as (NAME FILE REGEXP POS), like `org-refile-get-location'."
+    (let* ((targets (seq-filter #'cadr (org-refile-get-targets)))
+           (preview (consult--jump-preview))
+           (choice
+            (consult--read
+             (mapcar #'car targets)
+             :prompt (or prompt "Refile to: ")
+             :require-match t
+             :sort nil
+             :category 'org-heading
+             :history 'org-refile-history
+             :state (lambda (action cand)
+                      (funcall preview action
+                               (when-let* ((tgt (assoc cand targets))
+                                           (file (nth 1 tgt))
+                                           (buf (find-file-noselect file)))
+                                 (with-current-buffer buf
+                                   (copy-marker (or (nth 3 tgt) (point-min))))))))))
+      (assoc choice targets)))
+
+  (defun my/org-refile-with-preview (&optional arg)
+    "Like `org-refile', but preview targets while navigating."
+    (interactive "P")
+    (org-refile arg nil (my/org-refile-read-target)))
+
+  (defun my/org-refile-to-file (arg &optional file)
+    "Refile current heading to a heading in FILE, with preview.
+If FILE is nil, refile within the current buffer.
+If prefix ARG, copy instead of move."
+    (interactive "P")
+    (let ((org-refile-targets `((,file :maxlevel . 10)))
+          (org-refile-use-outline-path t)
+          (org-refile-keep arg))
+      (my/org-refile-with-preview)))
+
+  (defun my/org-refile-to-running-clock (arg)
+    "Refile current heading to the currently clocked in task.
+If prefix ARG, copy instead of move."
+    (interactive "P")
+    (unless (bound-and-true-p org-clock-current-task)
+      (user-error "No active clock to refile to"))
+    (let ((org-refile-keep arg))
+      (org-refile 2)))
+
+  (defvar my/org-refile-last-target nil
+    "Last refile target, as (NAME FILE REGEXP MARKER).")
+
+  (defun my/org-refile-remember-target (&optional arg _default-buffer rfloc _msg)
+    "Record RFLOC as the last refile target when refiling (not jumping)."
+    (when (and rfloc (not arg))
+      (pcase-let ((`(,name ,file ,regexp ,pos) rfloc))
+        (when-let* ((old (nth 3 my/org-refile-last-target)))
+          (set-marker old nil))
+        (setq my/org-refile-last-target
+              (list name file regexp
+                    (when pos
+                      (with-current-buffer (find-file-noselect file)
+                        (copy-marker pos))))))))
+
+  (defun my/org-refile-to-last (&optional arg)
+    "Refile current heading to the last refile target.
+With prefix ARG, copy instead of move."
+    (interactive "P")
+    (unless my/org-refile-last-target
+      (user-error "No refile target recorded yet"))
+    (pcase-let ((`(,name ,file ,regexp ,m) my/org-refile-last-target))
+      (when (and m (not (marker-buffer m)))
+        (user-error "The buffer of the last target was killed"))
+      (let ((org-refile-keep arg))
+        (org-refile nil nil (list name file regexp (and m (marker-position m)))))))
+  :config
+  (require 'my-refile)                  ; own library, speeds up refiling
+  (advice-add 'org-refile :before #'my/org-refile-remember-target)
+  (advice-add 'org-refile :after #'my/org-refile-save)
+  (keymap-set org-mode-map "C-c C-w" #'my/org-refile-with-preview))
+
+;; Refile by searching for text, with a live preview
+(use-package org-ql
+  :defer t
+  :preface
   (defvar my/org-ql-preview-commands '(org-ql-refile org-ql-find org-ql-find-in-agenda)
     "Commands whose org-ql completion shows a live preview.")
 
@@ -1671,7 +2049,6 @@ Otherwise call `evil-collection-unimpaired-paste-above`."
       (unless (eq (window-buffer my/org-ql-preview--window) buf)
         (set-window-buffer my/org-ql-preview--window buf))
       my/org-ql-preview--window))
-
 
   (defun my/org-ql-preview--candidate ()
     "Return the currently highlighted completion candidate, or nil."
@@ -1704,9 +2081,7 @@ Skips predicate tokens like todo:..., negated !words, and 1-char tokens."
 
   (defun my/org-ql-preview--reveal ()
     "Unfold enough to make point visible (including drawers/blocks)."
-    (if (fboundp 'org-fold-show-context)
-        (org-fold-show-context 'org-goto)
-      (org-show-context 'org-goto)))
+    (org-fold-show-context 'org-goto))
 
   (defun my/org-ql-preview--update ()
     "Show the entry for the current candidate, scrolled to the matched text."
@@ -1729,9 +2104,7 @@ Skips predicate tokens like todo:..., negated !words, and 1-char tokens."
                   (when (<= (point-min) marker (point-max))
                     (goto-char marker)
                     (my/org-ql-preview--reveal)
-                    (if (fboundp 'org-fold-show-entry)
-                        (org-fold-show-entry)
-                      (org-show-entry))
+                    (org-fold-show-entry)
                     (let* ((heading (line-beginning-position))
                            (heading-end (line-end-position))
                            (entry-end (save-excursion (outline-next-heading) (point)))
@@ -1777,35 +2150,62 @@ Skips predicate tokens like todo:..., negated !words, and 1-char tokens."
                 (apply orig args)))
           (my/org-ql-preview--clear)
           (set-buffer orig-buffer)))))
+  :config
+  (advice-add 'org-ql-completing-read :around #'my/org-ql-preview--around))
 
-  (advice-add 'org-ql-completing-read :around #'my/org-ql-preview--around)
+(use-package org-archive
+  :ensure nil
+  :defer t
+  :preface
+  (defun my/org-archive-under-top-heading (orig-fun &rest args)
+    "Archive under the entry's top-level heading, by calling ORIG-FUN with ARGS."
+    (let ((org-archive-location
+           (save-excursion
+             (let ((heading (org-get-heading t t)))
+               (while (org-up-heading-safe))
+               ;; A top-level heading is archived as it is
+               (if (string= heading (org-get-heading t t))
+                   "%s_archive::"
+                 (concat "%s_archive::* " (org-get-heading t t)))))))
+      (apply orig-fun args)))
+  :config
+  (advice-add 'org-archive-subtree :around #'my/org-archive-under-top-heading))
+;; }}}
 
-  (defun my/org-refile-read-target (&optional prompt)
-    "Read a refile target with consult preview.
-Return it as (NAME FILE REGEXP POS), like `org-refile-get-location'."
-    (let* ((targets (seq-filter #'cadr (org-refile-get-targets)))
-           (preview (consult--jump-preview))
-           (choice
-            (consult--read
-             (mapcar #'car targets)
-             :prompt (or prompt "Refile to: ")
-             :require-match t
-             :sort nil
-             :category 'org-heading
-             :history 'org-refile-history
-             :state (lambda (action cand)
-                      (funcall preview action
-                               (when-let* ((tgt (assoc cand targets))
-                                           (file (nth 1 tgt))
-                                           (buf (find-file-noselect file)))
-                                 (with-current-buffer buf
-                                   (copy-marker (or (nth 3 tgt) (point-min))))))))))
-      (assoc choice targets)))
+;;;; Capture {{{
+(use-package org-capture
+  :ensure nil
+  :defer t
+  :custom
+  (org-capture-templates
+   '(("d" "default" entry (file "capture.org") "* TODO %?\n")
+     ;; For org-protocol. Files are relative to `org-directory'.
+     ("url" "org-capture-url" entry (file "capture.org")
+      "* TODO %:annotation" :immediate-finish t)
+     ("clock" "URL to clock" plain (clock)
+      "- %:annotation" :immediate-finish t :prepend t)
+     ("refile" "refile entry" plain (function my/org-capture-refile-target)
+      "- %:annotation" :immediate-finish t :prepend t)
+     ("p" "org-capture-note" entry (file+headline "papers.org" "Inbox")
+      "* TODO %:description" :immediate-finish t)
+     ("n" "org-capture-note" entry (file "capture.org")
+      "* TODO %:description" :immediate-finish t)
+     ("w" "Web site" entry (file "org_protocol_html.org")
+      "* %a :website:\n\n%U %?\n\n%:initial")
+     ("word" "Word" entry (file "words.org")
+      "* %:link\n%:description" :immediate-finish t)))
+  :preface
+  (defun my/org-capture-abort-if-empty ()
+    "Don't store a capture that is only an empty TODO."
+    (when (= (count-matches "\\* TODO \n" (point-min) (point-max)) 1)
+      (setq org-note-abort t)))
 
-  (defun my/org-refile-with-preview (&optional arg)
-    "Like `org-refile', but preview targets while navigating."
-    (interactive "P")
-    (org-refile arg nil (my/org-refile-read-target)))
+  (defun my/org-capture-reset-abort ()
+    (setq org-note-abort nil))
+
+  (defun my/close-client-frame (frame)
+    (when (frame-live-p frame)
+      (delete-frame frame)))
 
   (defun my/org-capture-refile-target ()
     (let ((frame (selected-frame))
@@ -1822,230 +2222,663 @@ Return it as (NAME FILE REGEXP POS), like `org-refile-get-location'."
          (when (frame-parameter frame 'client)
            (delete-frame frame))
          (signal 'quit nil)))))
-
-  (defun my/org-refile-to-file (arg &optional file)
-    "Refile current heading to a heading in FILE, with preview.
-If FILE is nil, refile within the current buffer.
-If prefix ARG, copy instead of move."
-    (interactive "P")
-    (let ((org-refile-targets `((,file :maxlevel . 10)))
-          (org-refile-use-outline-path t)
-          (org-refile-keep arg))
-      (my/org-refile-with-preview)))
-
-  (defun my/org-refile-to-running-clock (arg)
-    "Refile current heading to the currently clocked in task.
-If prefix ARG, copy instead of move."
-    (interactive "P")
-    (unless (bound-and-true-p org-clock-current-task)
-      (user-error "No active clock to refile to"))
-    (let ((org-refile-keep arg))
-      (org-refile 2)))
-
-  (defvar my/org-refile-last-target nil
-    "Last refile target, as (NAME FILE REGEXP MARKER).")
-
-  (defun my/org-refile-remember-target (&optional arg _default-buffer rfloc _msg)
-    "Record RFLOC as the last refile target when refiling (not jumping)."
-    (when (and rfloc (not arg))
-      (pcase-let ((`(,name ,file ,regexp ,pos) rfloc))
-        (when-let* ((old (nth 3 my/org-refile-last-target)))
-          (set-marker old nil))
-        (setq my/org-refile-last-target
-              (list name file regexp
-                    (when pos
-                      (with-current-buffer (find-file-noselect file)
-                        (copy-marker pos))))))))
-
-  (advice-add 'org-refile :before #'my/org-refile-remember-target)
-
-  (defun my/org-refile-to-last (&optional arg)
-    "Refile current heading to the last refile target.
-With prefix ARG, copy instead of move."
-    (interactive "P")
-    (unless my/org-refile-last-target
-      (user-error "No refile target recorded yet"))
-    (pcase-let ((`(,name ,file ,regexp ,m) my/org-refile-last-target))
-      (when (and m (not (marker-buffer m)))
-        (user-error "The buffer of the last target was killed"))
-      (let ((org-refile-keep arg))
-        (org-refile nil nil (list name file regexp (and m (marker-position m)))))))
-
-  (keymap-set org-mode-map "C-c C-w" #'my/org-refile-with-preview)
-  ;; }}}
-
-  ;; Save files after 5 idle minutes
-  (setq my/idle-timer-until-save-buffers (* 5 60))
-  (run-with-idle-timer my/idle-timer-until-save-buffers my/idle-timer-until-save-buffers (lambda () (interactive) (save-some-buffers t)))
-
-  ;; Insert mode after going to capture
-  (add-hook 'org-capture-mode-hook 'evil-insert-state)
-  ;; Insert mode after going to add a note to logs
-  (add-hook 'org-log-buffer-setup-hook #'(lambda () (evil-insert 0)))
-
-  ;; Save capture on :wq
+  :hook ((org-capture-mode . evil-insert-state)
+         (org-log-buffer-setup . evil-insert-state)
+         (org-capture-prepare-finalize . my/org-capture-abort-if-empty)
+         (org-capture-after-finalize . my/org-capture-reset-abort))
+  :config
+  ;; :wq stores the capture, :q discards it
   (evil-define-key nil org-capture-mode-map
-    [remap evil-save-and-close] #'my-finalize-if-no-todo
-    [remap evil-save-modified-and-close] #'my-finalize-if-no-todo
-    [remap evil-quit] #'org-capture-kill)
+    [remap evil-save-and-close] #'org-capture-finalize
+    [remap evil-save-modified-and-close] #'org-capture-finalize
+    [remap evil-quit] #'org-capture-kill))
 
-  ;; Don't capture empty TODO tasks
-  (defun my-finalize-if-no-todo ()
+;; Capture from anywhere, in a drop-down frame
+(use-package yequake
+  :demand t
+  :custom
+  (yequake-frames
+   '(("org-capture-yeq"
+      (buffer-fns . ((lambda () (my/yequake-org-capture-refile nil "d"))))
+      (width . 0.75) (height . 0.5) (alpha . 1.0))))
+  :preface
+  (defun my/yequake-retoggle-unless-refiling (orig-fun &rest args)
+    "Call ORIG-FUN with ARGS, but keep the frame open while refiling."
+    (unless org-capture-is-refiling
+      (apply orig-fun args)))
+
+  (defun my/yequake--capture-done (&rest _)
+    "Stop closing the capture frame after captures, including this function.
+A named function, so that it can remove itself: a lambda stayed behind,
+one more for every capture."
+    (remove-hook 'org-capture-after-finalize-hook #'yequake-retoggle)
+    (remove-hook 'org-capture-after-finalize-hook #'my/yequake--capture-done)
+    (advice-remove 'org-capture-refile #'yequake-retoggle)
+    (advice-remove 'org-capture-refile #'my/yequake--capture-done))
+
+  (defun my/yequake-org-capture-refile (&optional goto keys)
+    "Like `yequake-org-capture', but wait for refiling before closing the frame.
+GOTO and KEYS are passed to `org-capture'."
+    (require 'org-capture)
+    (add-hook 'org-capture-after-finalize-hook #'my/yequake--capture-done)
+    (add-hook 'org-capture-after-finalize-hook #'yequake-retoggle)
+    (advice-add 'org-capture-refile :after #'my/yequake--capture-done)
+    (advice-add 'org-capture-refile :after #'yequake-retoggle)
+    (advice-add 'yequake-retoggle :around #'my/yequake-retoggle-unless-refiling)
+    ;; Show the template menu and capture buffer in the existing window
+    ;; instead of splitting the frame.
+    (let ((display-buffer-overriding-action '((display-buffer-same-window))))
+      (condition-case nil
+          (progn
+            (org-capture goto keys)
+            (delete-other-windows)
+            ;; Return the "CAPTURE-" buffer, which is current at this point.
+            (current-buffer))
+        ((error quit)
+         ;; Capture aborted: clean up and hide the capture frame.
+         (my/yequake--capture-done)
+         (advice-remove 'yequake-retoggle #'my/yequake-retoggle-unless-refiling)
+         (yequake-retoggle)))))
+
+  (defun my/monitor-at-pointer ()
+    "Return the monitor attributes alist for the monitor under the mouse."
+    (let* ((pos (mouse-absolute-pixel-position))
+           (x (car pos))
+           (y (cdr pos)))
+      (or (seq-find
+           (lambda (m)
+             (pcase-let ((`(,mx ,my ,mw ,mh) (alist-get 'geometry m)))
+               (and (>= x mx) (< x (+ mx mw))
+                    (>= y my) (< y (+ my mh)))))
+           (display-monitor-attributes-list))
+          (car (display-monitor-attributes-list)))))
+
+  (defun my/yequake-toggle-on-pointer-monitor (name)
+    "Toggle Yequake frame NAME, sized for the monitor under the mouse."
     (interactive)
-    (setq matches (count-matches "* TODO \n" 0))
-    (if (= matches 1)
-        (setq org-note-abort t)
-      nil))
-  (defun my-finalize-reset-abort ()
-    (interactive)
-    (setq org-note-abort nil))
+    (pcase-let* ((m (my/monitor-at-pointer))
+                 (`(,wx ,wy ,ww ,wh) (alist-get 'workarea m))
+                 (width  (floor (* 0.75 ww)))
+                 (height (floor (* 0.5 wh)))
+                 (yequake-frames
+                  (mapcar
+                   (lambda (entry)
+                     (if (equal (car entry) name)
+                         (cons (car entry)
+                               (append
+                                `((width . ,width)
+                                  (height . ,height)
+                                  (left . ,(+ wx (/ (- ww width) 2)))
+                                  (top . ,wy))
+                                (seq-remove
+                                 (lambda (c) (memq (car c) '(width height left top)))
+                                 (cdr entry))))
+                       entry))
+                   yequake-frames)))
+      (yequake-toggle name))))
 
-  (add-hook 'org-capture-prepare-finalize-hook #'my-finalize-if-no-todo)
-  (add-hook 'org-capture-after-finalize-hook #'my-finalize-reset-abort)
-
-  ;; Open buffer anywhere
-  (use-package yequake
-    :straight (yequake :fetcher github :repo "alphapapa/yequake")
-    :init
-    ;; Override the original function by waiting until refiling is done
-    (defun my/yequake-org-capture-refile (&optional goto keys)
-      "Call `org-capture' in a Yequake frame.
-Adds a function to `org-capture-after-finalize-hook' that closes
-the recently toggled Yequake frame and removes itself from the
-hook."
-      (let* ((remove-hook-fn (lambda ()
-                               (remove-hook 'org-capture-after-finalize-hook #'yequake-retoggle)
-                               (advice-remove 'org-capture-refile #'yequake-retoggle))))
-        (add-hook 'org-capture-after-finalize-hook remove-hook-fn)
-        (add-hook 'org-capture-after-finalize-hook #'yequake-retoggle)
-        (advice-add 'org-capture-refile :after remove-hook-fn)
-        (advice-add 'org-capture-refile :after #'yequake-retoggle)
-        (advice-add 'yequake-retoggle :around #'toggle-if-not-refiling)
-        ;; Show the template menu and capture buffer in the existing window
-        ;; instead of splitting the frame.
-        (cl-letf* (((symbol-function #'org-switch-to-buffer-other-window)
-                    (symbol-function #'switch-to-buffer)))
-          (condition-case nil
-              (progn
-                (org-capture goto keys)
-                (delete-other-windows)
-                ;; Return the "CAPTURE-" buffer, which is current at this point.
-                (current-buffer))
-            ((error quit)
-             ;; Capture aborted: clean up and hide the capture frame.
-             (remove-hook 'org-capture-after-finalize-hook #'yequake-retoggle)
-             (advice-remove 'org-capture-refile #'yequake-retoggle)
-             (advice-remove 'yequake-retoggle #'toggle-if-not-refiling)
-             (yequake-retoggle))))))
-
-    (defun toggle-if-not-refiling (orig-fun &rest args)
-      (unless org-capture-is-refiling
-        (apply orig-fun args)))
-    :custom
-    (yequake-frames
-     '(("org-capture-yeq"
-        (buffer-fns . ((lambda () (my/yequake-org-capture-refile nil "d"))))
-        (width . 0.75) (height . 0.5) (alpha . 1.0))
-       ))
-    :config
-
-    ;; Enable monitor focused to be used instead of where the Emacs client is
-    (defun my/monitor-at-pointer ()
-      "Return the monitor attributes alist for the monitor under the mouse."
-      (let* ((pos (mouse-absolute-pixel-position))
-             (x (car pos))
-             (y (cdr pos)))
-        (or (seq-find
-             (lambda (m)
-               (pcase-let ((`(,mx ,my ,mw ,mh) (alist-get 'geometry m)))
-                 (and (>= x mx) (< x (+ mx mw))
-                      (>= y my) (< y (+ my mh)))))
-             (display-monitor-attributes-list))
-            (car (display-monitor-attributes-list)))))
-
-    (defun my/yequake-toggle-on-pointer-monitor (name)
-      "Toggle Yequake frame NAME, sized for the monitor under the mouse."
-      (interactive)
-      (pcase-let* ((m (my/monitor-at-pointer))
-                   (`(,wx ,wy ,ww ,wh) (alist-get 'workarea m))
+;; Capture from the browser and other programs
+(use-package org-protocol
+  :ensure nil
+  :after org
+  :preface
+    (defun my/floating-capture-frame ()
+      "Return a visible frame named \"floating\" on the monitor under the mouse.
+  Reuses the hidden frame from an earlier capture if there is one."
+      (pcase-let* ((`(,wx ,wy ,ww ,wh) (alist-get 'workarea (my/monitor-at-pointer)))
                    (width  (floor (* 0.75 ww)))
                    (height (floor (* 0.5 wh)))
-                   (yequake-frames
-                    (mapcar
-                     (lambda (entry)
-                       (if (equal (car entry) name)
-                           (cons (car entry)
-                                 (append
-                                  `((width . ,width)
-                                    (height . ,height)
-                                    (left . ,(+ wx (/ (- ww width) 2)))
-                                    (top . ,wy))
-                                  (seq-remove
-                                   (lambda (c) (memq (car c) '(width height left top)))
-                                   (cdr entry))))
-                         entry))
-                     yequake-frames)))
-        (yequake-toggle name)))
-    )
+                   (frame  (or (seq-find (lambda (f) (equal (frame-parameter f 'name) "floating"))
+                                         (frame-list))
+                               (make-frame '((name . "floating")
+                                             (minibuffer . t)
+                                             (visibility . nil))))))
+        (set-frame-size frame width height t)
+        (set-frame-position frame (+ wx (/ (- ww width) 2)) wy)
+        (make-frame-visible frame)
+        (select-frame-set-input-focus frame)
+        frame))
 
-  ;; Make the first tab behave properly, taken from doomemacs
-  (add-hook 'org-tab-first-hook #'my/org-indent-maybe-h)
-  (defun my/org-indent-maybe-h ()
-    "Indent the current item (header or item), if possible.
-Made for `org-tab-first-hook' in evil-mode."
+  (defun my/org-protocol-capture-floating (url)
+    "Run org-protocol URL in a floating frame on the monitor under the mouse."
+    (require 'org-protocol)
+    (require 'org-capture)
+    (let* ((frame (my/floating-capture-frame))
+           (close (lambda ()
+                    (when (frame-live-p frame)
+                      (make-frame-invisible frame t))))
+           ;; Don't split the frame
+           (display-buffer-overriding-action '((display-buffer-same-window))))
+      (condition-case nil
+          ;; The capture handler is :kill-client and calls `server-edit';
+          ;; there is no client buffer here.
+          (cl-letf (((symbol-function #'server-edit) #'ignore))
+            (org-protocol-check-filename-for-protocol url nil nil)
+            (if (string-prefix-p "CAPTURE-" (buffer-name))
+                ;; Interactive template: hide the frame when the capture buffer dies.
+                (progn (delete-other-windows)
+                       (add-hook 'kill-buffer-hook close nil t))
+              ;; :immediate-finish template: already done.
+              (funcall close)))
+        ((error quit) (funcall close))))))
+;; }}}
+
+;;;; Agenda {{{
+(use-package calendar
+  :ensure nil
+  :defer t
+  :custom (calendar-week-start-day 1))  ; Monday
+
+;; Only show daylight saving time changes
+(use-package holidays
+  :ensure nil
+  :defer t
+  :config
+  (require 'solar)
+  (setq calendar-holidays
+        '((holiday-sexp calendar-daylight-savings-starts
+                        (format "Daylight Saving Time Begins %s"
+                                (solar-time-string
+                                 (/ calendar-daylight-savings-starts-time (float 60))
+                                 calendar-standard-time-zone-name)))
+          (holiday-sexp calendar-daylight-savings-ends
+                        (format "Daylight Saving Time Ends %s"
+                                (solar-time-string
+                                 (/ calendar-daylight-savings-ends-time (float 60))
+                                 calendar-daylight-time-zone-name))))))
+
+(use-package org-agenda
+  :ensure nil
+  :defer t
+  :custom
+  (org-agenda-files (expand-file-name "agenda_files" my/notes-dir)) ; lists the files
+  (org-agenda-include-diary nil)
+  ;; Hide finished tasks; the time they were closed is still shown
+  (org-agenda-skip-deadline-if-done t)
+  (org-agenda-skip-scheduled-if-done t)
+  ;; No deadline warning before the scheduled date
+  (org-agenda-skip-deadline-prewarning-if-scheduled 'pre-scheduled)
+  (org-deadline-warning-days 0)
+  (org-agenda-show-future-repeats nil)
+  ;; Layout
+  (org-agenda-start-on-weekday nil)     ; start today
+  (org-agenda-compact-blocks t)
+  (org-agenda-block-separator nil)
+  (org-agenda-current-time-string "---*> now <*---")
+  (org-agenda-time-grid '((weekly today require-timed)
+                          (800 1000 1200 1400 1600 1800 2000)
+                          "…  " "---------------"))
+  (org-agenda-prefix-format
+   '((agenda . " %-24:(my/org-agenda-top-heading)  %12t  %s %-4e")
+     (todo . " %-24:(my/org-agenda-top-heading) %-4e ")
+     (tags . " %-24:(my/org-agenda-top-heading) %-6e")
+     (search . " %-24:(my/org-agenda-top-heading) %-6e")))
+  (org-habit-graph-column 60)
+  ;; Log mode
+  (org-agenda-start-with-log-mode nil)
+  (org-agenda-log-mode-items '(closed clock))
+  :preface
+  (defface my-org-agenda-scheduled-face
+    '((t :foreground "DarkBlue" :weight bold))
+    "Face for scheduled prefix in agenda.")
+
+  (defface my-org-agenda-deadline-face
+    '((t :foreground "Firebrick" :weight bold))
+    "Face for deadline prefix in agenda.")
+
+  (defun my/org-date-in-a-week ()
+    "Return the date one week from today, as YYYY-MM-DD."
+    (format-time-string "%Y-%m-%d" (time-add nil (days-to-time 7))))
+
+  (defun my/top-heading-title ()
+    "Category or top-level heading title for the entry at point (Org buffer)."
+    (save-excursion
+      (while (org-up-heading-safe))
+      (let ((category (org-entry-get nil "CATEGORY"))
+            (file-name (file-name-sans-extension (buffer-name)))
+            (title (org-get-heading t t t t)))
+        (truncate-string-to-width
+         (if (member category (list nil "" file-name)) (or title "") category)
+         24 nil nil "…"))))
+
+  (defun my/org-agenda-top-heading ()
+    "Top-level heading (or category) for use in `org-agenda-prefix-format'."
+    (cond
+     ;; Normal case: Org evaluates the prefix in the source buffer, at the heading.
+     ((and (derived-mode-p 'org-mode) (org-at-heading-p))
+      (my/top-heading-title))
+     ;; In the agenda buffer (e.g. redraw after clock-in): follow the line's marker.
+     ((and (derived-mode-p 'org-agenda-mode) (org-get-at-bol 'org-hd-marker))
+      (org-with-point-at (org-get-at-bol 'org-hd-marker)
+        (my/top-heading-title)))
+     ;; Time-grid lines and anything else.
+     (t "")))
+
+  (defun my/org-agenda-s-or-d-prefix ()
+    "Return plain prefix 'S: MM-DD Ddd' or 'D: MM-DD Ddd' or \"\"."
+    (let ((s (org-entry-get nil "SCHEDULED"))
+          (d (org-entry-get nil "DEADLINE")))
+      (cond
+       (s (format "S: %s"
+                  (format-time-string "%m-%d %a"
+                                      (org-time-string-to-time s))))
+       (d (format "D: %s"
+                  (format-time-string "%m-%d %a"
+                                      (org-time-string-to-time d))))
+       (t ""))))
+
+  (defun my/org-agenda-colorize-s-d-prefix ()
+    "Apply faces to `S:` / `D:` prefixes produced by `my/org-agenda-s-or-d-prefix`."
+    (when (derived-mode-p 'org-agenda-mode)
+      (let ((inhibit-read-only t))
+        (save-excursion
+          (goto-char (point-min))
+          ;; match "S: 09-22 Mon" or "D: 09-30 Tue"
+          (while (re-search-forward "\\(S: \\|D: \\)[0-9]\\{2\\}-[0-9]\\{2\\} [A-Za-z]+"
+                                    nil t)
+            (let ((type (match-string 1))
+                  (beg (match-beginning 0))
+                  (end (match-end 0)))
+              (add-text-properties
+               beg end `(face ,(if (string= type "S: ")
+                                   'my-org-agenda-scheduled-face
+                                 'my-org-agenda-deadline-face)))))))))
+
+  (defun my/org-agenda-truncate-lines ()
+    (setq truncate-lines t))
+
+  (defun my/org-agenda-save (&rest _)
+    "Save all Org buffers, quietly."
+    (let ((inhibit-message t)) (org-save-all-org-buffers)))
+
+  (defun my/org-agenda-goto-smart ()
+    "Go to org heading, reusing window if file is already visible.
+    If the target buffer is already visible in another window, close the agenda window."
     (interactive)
-    (cond ((not (and (bound-and-true-p evil-local-mode)
-                     (evil-insert-state-p)))
-           nil)
-          ((and (bound-and-true-p org-cdlatex-mode)
-                (or (org-inside-LaTeX-fragment-p)
-                    (org-inside-latex-macro-p)))
-           nil)
-          ((org-at-item-p)
-           (if (eq this-command 'org-shifttab)
-               (org-outdent-item-tree)
-             (org-indent-item-tree))
-           t)
-          ((org-at-heading-p)
-           (ignore-errors
-             (if (eq this-command 'org-shifttab)
-                 (org-promote)
-               (org-demote)))
-           t)
-          ((org-in-src-block-p t)
-           (save-window-excursion
-             (org-babel-do-in-edit-buffer
-              (call-interactively #'indent-for-tab-command)))
-           t)
-          ((and (save-excursion
-                  (skip-chars-backward " \t")
-                  (bolp))
-                (org-in-subtree-not-table-p))
-           (call-interactively #'tab-to-tab-stop)
-           t)))
+    (let* ((marker (or (org-get-at-bol 'org-marker)
+                       (org-agenda-error)))
+           (buffer (marker-buffer marker))
+           (pos (marker-position marker))
+           (window (get-buffer-window buffer))
+           (agenda-window (selected-window)))
+      (if window
+          ;; Buffer already visible, switch to that window and close agenda
+          (progn
+            (select-window window)
+            (delete-window agenda-window))
+        ;; Buffer not visible, use current window
+        (switch-to-buffer buffer))
+      (goto-char pos)
+      (org-fold-show-context 'agenda)
+      (recenter)))
 
-  ;; Archive
-  (defun my/update-archive-location (orig-fun &rest args)
-    "Update org-archive-location to use the top- level heading"
-    (let (org-archive-location)
-      (save-excursion
-        (let ((current-heading-title (org-get-heading t t)))
-          (while (org-up-heading-safe))
-          ;; If it's top-level heading, just archive it as is
-          (setq org-archive-location
-                (if (string= current-heading-title (org-get-heading t t)) "%s_archive::"
-                  (concat "%s_archive::* " (org-get-heading t t))))))
-      (apply orig-fun args)
-      ))
+  (defun my/open-super-agenda ()
+    "Show the default agenda in the whole frame."
+    (interactive)
+    (org-agenda nil "a")
+    (delete-other-windows))
+  :hook ((org-agenda-finalize . my/org-agenda-colorize-s-d-prefix)
+         (org-agenda-finalize . my/org-agenda-truncate-lines))
+  :init
+  (custom-set-faces
+   '(org-agenda-clocking ((t (:background "light gray" :box (:color "light gray")))))
+   '(org-agenda-dimmed-todo-face ((t (:inverse-video nil :box nil :weight normal)))))
+  :config
+  (advice-add 'org-agenda-quit :before #'my/org-agenda-save)
 
-  (advice-add 'org-archive-subtree :around #'my/update-archive-location)
+  ;; The groups are in backquotes, so the dates are computed for every agenda
+  (setq org-agenda-custom-commands
+        '(("a" "Default agenda"
+           (
+            (agenda ""
+                    ((org-agenda-span 'day)
+                     (org-agenda-prefix-format '((agenda . " %?-24:(my/org-agenda-top-heading)%?-12t%?-s %4e ")))
+                     (org-super-agenda-groups
+                      '((:name none
+                               :time-grid t
+                               :scheduled today
+                               :scheduled past)
+                        (:discard (:anything))
+                        ))))
+            (alltodo ""
+                     (
+                      (org-agenda-overriding-header "")
+                      (org-agenda-sorting-strategy '(timestamp-up))
+                      (org-agenda-prefix-format '((todo . " %-22:(my/org-agenda-top-heading) %13(my/org-agenda-s-or-d-prefix)  %-4e ")))
+                      (org-super-agenda-groups
+                       '(
+                         (:discard (:scheduled today))
+                         (:name "Tasks" :todo "NEXT")
+                         (:discard (:anything))
+                         ))))
+            (agenda nil
+                    (
+                     (org-agenda-span 'day)
+                     (org-super-agenda-header-separator "")
+                     (org-agenda-format-date "")
+                     (org-deadline-warning-days 7)
+                     (org-agenda-prefix-format '((agenda . " %-24(my/org-agenda-top-heading)%s %4e ")))
+                     (org-agenda-deadline-leaders '("Deadline: " "(%1dd.)" "%2d d. ago: "))
+                     (org-super-agenda-groups
+                      `((:discard (:log closed))
+                        (:discard (:scheduled t))
+                        (:name "Deadline"
+                               :and (:deadline (before ,(my/org-date-in-a-week)) :not (:todo "BLOCKED")))
+                        (:discard (:anything))
+                        ))))
+            (alltodo ""
+                     (
+                      (org-agenda-sorting-strategy '(timestamp-up))
+                      (org-agenda-prefix-format '((todo . " %-22:(my/org-agenda-top-heading) %13(my/org-agenda-s-or-d-prefix)  %-4e ")))
+                      (org-agenda-overriding-header "")
+                      (org-super-agenda-groups
+                       '(
+                         (:discard (:todo "NEXT" :scheduled today))
+                         (:name "Blocked" :todo "BLOCKED")
+                         (:name "High priority"
+                                :priority "A")
+                         (:name "Capture"
+                                :file-path ".*capture.org")
+                         (:name "Tasks" :and (:file-path ".*/tasks.org" :not (:property "SKIP_IN_A_WEEK")))
+                         (:discard (:anything))
+                         ))))
+            (alltodo ""
+                     (
+                      (org-agenda-overriding-header "")
+                      (org-agenda-sorting-strategy '(timestamp-up))
+                      (org-agenda-prefix-format '((todo . " %-22:(my/org-agenda-top-heading) %13(my/org-agenda-s-or-d-prefix)  %-4e ")))
+                      (org-super-agenda-groups
+                       `((:discard (:scheduled today :priority "A"))
+                         (:name "In a week" :and (:scheduled (before ,(my/org-date-in-a-week)) :not (:property "SKIP_IN_A_WEEK") :not (:todo "NEXT") :not (:file-path ".*/tasks.org") :not (:file-path ".*/other_tasks.org") :not (:file-path ".*/capture.org")))
+                         (:discard (:anything))
+                         ))))
+            ))
+          ("o" "Others"
+           ((alltodo ""
+                     (
+                      (org-agenda-prefix-format '((todo . " %-5e")))
+                      (org-agenda-overriding-header "")
+                      (org-super-agenda-header-separator "")
+                      (org-super-agenda-groups
+                       '(
+                         (:name "Capture"
+                                :file-path ".*capture.org")
+                         (:name "\nTasks"
+                                :file-path ".*/tasks.org")
+                         (:discard (:anything))
+                         ))))
+            (todo "DONE" ((org-agenda-overriding-header "\nCompleted")))
+            (todo "CANCELED" ((org-agenda-overriding-header "\nCanceled")))
+            ))
+          ("c" "Calendar"
+           (
+            (agenda ""
+                    ((org-agenda-prefix-format '((agenda . " %-24(my/org-agenda-top-heading)  %?-12t%s %4e "))))
+                    )))
+          )))
 
-  ;; Toggle subtree narrowing
-  (keymap-set org-mode-map "C-x n t" #'org-toggle-narrow-to-subtree)
+(use-package org-super-agenda
+  :after org-agenda
+  :demand t                             ; :hook would delay it
+  :custom (org-super-agenda-header-prefix "")
+  :preface
+  (defun my/org-agenda-evil-bindings ()
+    ;; 1) Normal agenda buffer bindings: buffer-local to this agenda buffer
+    (evil-local-set-key 'motion (kbd "q") #'org-agenda-quit)
+    (evil-local-set-key 'motion (kbd "C-h") #'evil-window-left)
+    (evil-local-set-key 'motion (kbd "C-l") #'evil-window-right)
+    (evil-local-set-key 'motion (kbd "C-j") #'my/org-agenda-goto-smart)
+    (evil-local-set-key 'motion (kbd "C-m") #'my/org-agenda-goto-smart)
+    (evil-local-set-key 'motion (kbd "<return>") #'my/org-agenda-goto-smart)
+    (evil-local-set-key 'motion (kbd "gj") #'org-agenda-next-item)
+    (evil-local-set-key 'motion (kbd "gk") #'org-agenda-previous-item)
+    (evil-local-set-key 'motion (kbd "gx") #'org-open-at-point-global)
 
-  (require 'cl-lib)
-  (require 'org-element)
+    ;; 2) Super-agenda *header* bindings: buffer-local copy of the header map
+    (when (boundp 'org-super-agenda-header-map)
+      (setq-local org-super-agenda-header-map
+                  (copy-keymap org-super-agenda-header-map))
+      (evil-define-key 'motion org-super-agenda-header-map
+        (kbd "q") #'org-agenda-quit
+        (kbd "C-h") #'evil-window-left
+        (kbd "C-l") #'evil-window-right
+        (kbd "C-j") #'my/org-agenda-goto-smart
+        (kbd "C-m") #'my/org-agenda-goto-smart
+        (kbd "<return>") #'my/org-agenda-goto-smart
+        (kbd "gj") #'org-agenda-next-item
+        (kbd "gk") #'org-agenda-previous-item
+        (kbd "gx") #'org-open-at-point-global)))
+  :hook (org-agenda-mode . my/org-agenda-evil-bindings)
+  :config
+  (setq org-super-agenda-header-map (make-sparse-keymap))
+  (org-super-agenda-mode 1))
+;; }}}
 
+;;;; Effort and properties {{{
+(use-package org
+  :ensure nil
+  :defer t
+  :custom
+  (org-duration-units '(("m" . 1) ("h" . 60) ("d" . 1440) ("w" . 10080)
+                        ("mon" . 43200) ("y" . 525960.0)))
+  (org-global-properties
+   '(("COLUMNS" . "%50ITEM(Task) %2PRIORITY %5Effort(Effort){:} %5CLOCKSUM(Spent)")
+     ("TYPE_ALL" . "activity hub standalone")))
+  :preface
+  (defvar my/org-inhibit-effort-hook nil
+    "Non-nil while `my/org-normalize-effort' changes the effort itself.")
+
+  (defun my/org-normalize-effort (property _value)
+    "Convert the effort to HH:MM when PROPERTY is Effort."
+    (when-let* (((string= property "Effort"))
+                ((not my/org-inhibit-effort-hook))
+                (effort (org-entry-get nil "Effort")))
+      (let ((my/org-inhibit-effort-hook t))
+        (org-entry-put nil "Effort" (org-duration-from-minutes
+                                     (org-duration-to-minutes effort))))))
+
+  ;; Repeated tasks with an ADJUST_TO_WEEKEND or FIRST_WEEKEND_REPEAT property
+  (defun my/org-adjust-to-weekend (date)
+    "Adjust DATE to the next weekend if it falls on a weekday."
+    (let* ((day (calendar-day-of-week (calendar-gregorian-from-absolute (org-time-string-to-absolute date)))))
+      (cond
+       ;; If Monday to Friday, shift to Saturday
+       ((and (>= day 1) (<= day 5))
+        (format-time-string "<%Y-%m-%d %a>" (time-add (org-time-string-to-time date) (days-to-time (- 6 day)))))
+       ;; If Saturday or Sunday, leave as is
+       (t date))))
+
+  (defun my/org-first-weekend-of-next-month ()
+    "Return timestamp string for the first weekend (Sat/Sun) of the next month."
+    (let* ((now (current-time))
+           (decoded (decode-time now))
+           (month (nth 4 decoded))
+           (year (nth 5 decoded))
+           ;; Move to first day of next month
+           (first-next-month (encode-time 0 0 0 1 (1+ month) year)))
+      ;; Loop through first 7 days of next month to find Sat or Sun
+      (cl-loop for i from 0 to 6
+               for date = (time-add first-next-month (days-to-time i))
+               for dow = (string-to-number (format-time-string "%u" date)) ; 6=Sat, 7=Sun
+               when (or (= dow 6) (= dow 7))
+               return (format-time-string (org-time-stamp-format) date))))
+
+  (defun my/org-adjust-repeater-to-weekend ()
+    "When a repeater updates, adjust it to the next weekend if it falls on a weekday."
+    (when (org-entry-get nil "FIRST_WEEKEND_REPEAT")
+      (let ((new-date (my/org-first-weekend-of-next-month)))
+        (org-entry-put nil "SCHEDULED" new-date)))
+    (when (org-entry-get nil "ADJUST_TO_WEEKEND")
+      (let* ((scheduled (org-entry-get nil "SCHEDULED"))
+             (deadline (org-entry-get nil "DEADLINE")))
+        (when scheduled
+          (org-entry-put nil "SCHEDULED" (my/org-adjust-to-weekend scheduled)))
+        (when deadline
+          (org-entry-put nil "DEADLINE" (my/org-adjust-to-weekend deadline))))))
+  :config
+  (add-hook 'org-property-changed-functions #'my/org-normalize-effort)
+  (add-hook 'org-todo-repeat-hook #'my/org-adjust-repeater-to-weekend)
+  ;; Offer these in the property prompt, also in files that don't use them yet
+  (add-to-list 'org-default-properties "TYPE")
+  (add-to-list 'org-default-properties "SKIP_IN_A_WEEK")) ; hides a task from the agenda
+;; }}}
+
+;;;; Clocking {{{
+(use-package org-clock
+  :ensure nil
+  :after org
+  :demand t
+  :custom
+  (org-clock-persist t)                 ; keep the history when Emacs closes
+  (org-clock-in-resume t)               ; resume when clocking into a task with an open clock
+  (org-clock-out-remove-zero-time-clocks t)
+  (org-clock-history-length 20)
+  (org-clock-clocktable-default-properties
+   '(:maxlevel 2 :narrow 40! :link t :sort (5 . ?t) :fileskip0 t :stepskip0 t
+     :scope agenda :block today :properties ("Effort")))
+  :preface
+  (defvar my/org-clock-status-file "/tmp/org_current_task"
+    "Describes the running clock, for the status bar.")
+
+  (defun my/org-clock-write-status ()
+    "Write the current task to `my/org-clock-status-file'."
+    (let* ((today (format-time-string "%Y-%m-%d"))
+           (minutes (save-restriction
+                      (org-narrow-to-subtree)
+                      (org-clock-sum (concat today " 00:00") (concat today " 23:59"))))
+           (lines (list (org-get-heading t t t t)
+                        (or (org-entry-get nil "Effort") "")
+                        (substring-no-properties (org-clock-get-clock-string))
+                        (format "%s" minutes)
+                        (what-line)
+                        (or (buffer-file-name) ""))))
+      (with-temp-file my/org-clock-status-file
+        (insert (mapconcat (lambda (s) (concat s " ")) lines "\n") "\n"))))
+
+  (defun my/org-clock-remove-status ()
+    (when (file-exists-p my/org-clock-status-file)
+      (delete-file my/org-clock-status-file)))
+
+  (defun my/org-clock-save-buffer ()
+    "Save the buffer after a clock event, if it has a file and is modified."
+    (when (and (buffer-file-name) (buffer-modified-p))
+      (save-buffer)))
+
+  (defun my/org-collapse-clocks ()
+    "Replace all CLOCK lines before today in the current entry with a
+single one that has the same total duration.  Today's clocks are kept."
+    (interactive)
+    (save-excursion
+      (org-back-to-heading t)
+      (let ((end (copy-marker (save-excursion (outline-next-heading) (point))))
+            (today (format-time-string "%Y-%m-%d"))
+            (total 0)
+            (start-str nil)
+            (ins nil))
+        (while (re-search-forward
+                "^[ \t]*CLOCK: \\[\\([^]]+\\)\\]--\\[[^]]+\\] +=> +\\([0-9]+\\):\\([0-9]+\\)[ \t]*$"
+                end t)
+          (let ((this-start (match-string 1)))
+            ;; Only touch clocks whose start date is before today
+            (when (string< (substring this-start 0 10) today)
+              (setq total (+ total (* 60 (string-to-number (match-string 2)))
+                             (string-to-number (match-string 3))))
+              ;; Keep the earliest start time
+              (when (or (null start-str) (string< this-start start-str))
+                (setq start-str this-start))
+              (unless ins
+                (setq ins (copy-marker (line-beginning-position))))
+              (delete-region (line-beginning-position)
+                             (min (point-max) (1+ (line-end-position)))))))
+        (when ins
+          (goto-char ins)
+          (let* ((system-time-locale "C")
+                 (start (org-time-string-to-time (concat "[" start-str "]")))
+                 (stop  (time-add start (* 60 total))))
+            (insert (format "CLOCK: [%s]--[%s] => %d:%02d\n"
+                            start-str
+                            (format-time-string "%Y-%m-%d %a %H:%M" stop)
+                            (/ total 60) (% total 60))))))))
+
+  (defun my/org-clock-out-done ()
+    "Clock out and mark the clocked task as done.
+Not with `org-clock-out-switch-to-state': after a clock of 0 minutes that
+changes the next heading instead."
+    (interactive)
+    (unless (org-clocking-p) (user-error "No active clock"))
+    (let ((task (copy-marker org-clock-hd-marker)))
+      (org-clock-out)
+      (org-with-point-at task (org-todo "DONE"))
+      (set-marker task nil)))
+
+  (defun my/org-toggle-last-clock (arg)
+    "Toggles last
+Clock out if an active clock is running (or cancel it if prefix ARG is non-nil).
+If no clock is active, then clock into the last item. See `org-clock-in-last' to
+see how ARG affects this command."
+    (interactive "P")
+    (require 'org-clock)
+    (cond ((org-clocking-p)
+           (if arg
+               (org-clock-cancel)
+             (org-clock-out)))
+          ((and (null org-clock-history)
+                (or (org-at-heading-p)
+                    (org-at-item-p))
+                (y-or-n-p "No active clock. Clock in on current item?"))
+           (org-clock-in))
+          ((org-clock-in-last arg))))
+
+  (defun my/get-org-scheduled-time-range (s)
+    "Transform `SCHEDULED: <DATE DAY HH:MM-HH:MM>` in string S to
+   `SCHEDULED: <DATE DAY HH:MM>`."
+    (when (stringp s)
+      (replace-regexp-in-string
+       "<\\([^>]+\\) [0-9]\\{2\\}:[0-9]\\{2\\}-\\([0-9]\\{2\\}:[0-9]\\{2\\}\\)>"
+       "<\\1 \\2>"
+       s)))
+
+  (defun my/org-goto-next-scheduled ()
+    "Go to the agenda entry with the closest future scheduled time."
+    (interactive)
+    (require 'org)
+    (let (closest closest-time)
+      (org-map-entries
+       (lambda ()
+         (let* ((scheduled (my/get-org-scheduled-time-range (org-entry-get nil "SCHEDULED")))
+                (time (and scheduled
+                           (string-match-p "[0-9]+:[0-9]+" scheduled)
+                           (org-time-string-to-time scheduled))))
+           (when (and time
+                      (time-less-p nil time)
+                      (or (null closest-time) (time-less-p time closest-time)))
+             (setq closest (point-marker)
+                   closest-time time))))
+       nil 'agenda)
+      (if (not closest)
+          (message "No entry found with a future scheduled timestamp including time.")
+        (switch-to-buffer (marker-buffer closest))
+        (goto-char closest)
+        (org-fold-reveal)
+        (org-fold-show-entry)
+        (org-fold-show-children))))
+  :hook ((org-clock-in . my/org-clock-write-status)
+         (org-clock-in . my/org-clock-save-buffer)
+         ((org-clock-out org-clock-cancel) . my/org-clock-remove-status)
+         ((org-clock-out org-clock-cancel) . my/org-clock-save-buffer))
+  :config (org-clock-persistence-insinuate))
+
+;; Add clock time afterwards
+(use-package org-retroclock
+  :ensure (:host github :repo "Jotham-LEC/org-retroclock")
+  :after org)
+;; }}}
+
+;;;; Sorting {{{
+(use-package org
+  :ensure nil
+  :defer t
+  :preface
   (defvar my/org-sort-todo-order '("NEXT" "BLOCKED" "TODO" "DONE" "CANCELED")
     "TODO keywords in the order `my/org-sort' places them.
 Keywords not listed here come right after these; entries without
@@ -2141,991 +2974,37 @@ Afterwards, point is on the first of the sorted headings."
                  (org-goto-first-child))
         (goto-char (point-min))
         (unless (org-at-heading-p)
-          (outline-next-heading)))))
-
-  ;; Agenda
-  ;; Open agenda files to buffer at startup
-  (setq
-   ;; Remove completed deadline, scheduled, completed from agenda
-   ;; The time when it get closed will be shown
-   org-agenda-skip-deadline-if-done t
-   org-agenda-skip-scheduled-if-done t
-   ;; Hide the deadline prewarning prior to scheduled date.
-   org-agenda-skip-deadline-prewarning-if-scheduled 'pre-scheduled
-   ;; Calendar starts at Monday
-   calendar-week-start-day 1
-   org-deadline-warning-days 0
-   org-agenda-compact-blocks t
-   org-agenda-block-separator nil
-   ;;Show today +7 days
-   org-agenda-start-on-weekday nil)
-
-  ;; Remove diary from agenda
-  (setq org-agenda-include-diary nil)
-
-  ;; Add Daylight saving time in agenda
-  (with-eval-after-load 'holidays
-    (require 'solar)
-    (setq calendar-holidays
-          '((holiday-sexp calendar-daylight-savings-starts
-                          (format "Daylight Saving Time Begins %s"
-                                  (solar-time-string
-                                   (/ calendar-daylight-savings-starts-time (float 60))
-                                   calendar-standard-time-zone-name)))
-            (holiday-sexp calendar-daylight-savings-ends
-                          (format "Daylight Saving Time Ends %s"
-                                  (solar-time-string
-                                   (/ calendar-daylight-savings-ends-time (float 60))
-                                   calendar-daylight-time-zone-name))))))
-
-  ;; Improve performance for interactive cmds (e.g. agenda, calendar blocks, etc.) in daemon mode
-  (defun my/command-with-high-gc (orig-fn &rest args)
-    (let ((gc-cons-threshold most-positive-fixnum)
-          (gc-cons-percentage 0.6))
-      (apply orig-fn args)))
-
-  (when (daemonp)
-    (advice-add 'command-execute :around #'my/command-with-high-gc))
-
-  ;; {{{ Images
-  (setq
-   org-link-abbrev-alist '(("img" . "~/notes/images/%s")) ;; allow [[img:]] links
-   org-startup-with-inline-images t
-   org-image-actual-width nil ;; Use ATTR_ORG then original size
-   org-attach-auto-tag nil) ;; Don't use attachment
-
-  ;; Paste clipboard images in Org as [[img:NAME]] links (Emacs + Evil)
-  ;; yank-media handler: save the image, insert an img: link
-  (defun my/org-yank-image-as-img-link (mimetype data)
-    "Save clipboard image DATA where an img: link points, and insert that link.
-The location comes from the \"img\" entry in `org-link-abbrev-alist'."
-    (let* ((ext  (pcase (cadr (split-string (symbol-name mimetype) "/"))
-                   ("jpeg" "jpg")
-                   (e e)))
-           (base (format-time-string "%Y%m%d_%H%M%S"))
-           (name (concat base "." ext))
-           (path (lambda (n) (expand-file-name (org-link-expand-abbrev (concat "img:" n)))))
-           (n 1))
-      ;; Avoid clobbering if two pastes happen within the same second.
-      (while (file-exists-p (funcall path name))
-        (setq name (format "%s_%d.%s" base n ext)
-              n (1+ n)))
-      (make-directory (file-name-directory (funcall path name)) t)
-      (with-temp-file (funcall path name)
-        (set-buffer-multibyte nil)
-        (setq buffer-file-coding-system 'binary)
-        (insert data))
-      (insert (format "[[img:%s]]" name))))
-
-  (defun my/org-register-img-yank-handler ()
-    ;; Same regexp as Org's own handler, so this one replaces it in the buffer.
-    (yank-media-handler "image/.*" #'my/org-yank-image-as-img-link))
-
-  (add-hook 'org-mode-hook #'my/org-register-img-yank-handler)
-
-  ;; Clipboard check
-  (defun my/org-clipboard-has-image-p ()
-    "Non-nil if the system clipboard currently offers an image."
-    (let ((targets (ignore-errors (gui-get-selection 'CLIPBOARD 'TARGETS))))
-      (and targets
-           (seq-some (lambda (tgt)
-                       (string-prefix-p "image/" (symbol-name tgt)))
-                     targets))))
-
-  ;; Evil: p / P (and "+p, "*p)
-  (with-eval-after-load 'evil
-    (defun my/evil-org-paste-image (orig-fn after count &optional register &rest args)
-      "In Org buffers, paste an image with `yank-media' if the clipboard has one.
-AFTER non-nil means paste after the cursor (like `p')."
-      (if (and (derived-mode-p 'org-mode)
-               (memq register '(nil ?+ ?*))
-               (my/org-clipboard-has-image-p))
-          (progn
-            (when (and after (not (eolp)))
-              (forward-char))
-            (yank-media))
-        (apply orig-fn count register args)))
-
-    (defun my/evil-paste-after-a (orig-fn &rest args)
-      (apply #'my/evil-org-paste-image orig-fn t args))
-
-    (defun my/evil-paste-before-a (orig-fn &rest args)
-      (apply #'my/evil-org-paste-image orig-fn nil args))
-
-    (advice-add 'evil-paste-after  :around #'my/evil-paste-after-a)
-    (advice-add 'evil-paste-before :around #'my/evil-paste-before-a))
-
-  ;; Add binding to add ATTR_ORG to images
-  (defun my/org-image-width ()
-    "Insert (or jump to) #+ATTR_ORG :width above the image link on this line,
-and select the width value."
-    (interactive)
-    (unless (save-excursion
-              (forward-line 0)
-              (re-search-forward org-link-bracket-re (line-end-position) t))
-      (user-error "No image link on this line"))
-    (let ((indent (current-indentation)) beg end)
-      (forward-line 0)
-      (if (save-excursion
-            (and (zerop (forward-line -1))
-                 (looking-at "[ \t]*#\\+ATTR_ORG:.*:width[ \t]+\\([0-9]+\\)")))
-          ;; Already has a width: select it.
-          (setq beg (match-beginning 1) end (match-end 1))
-        ;; Insert a new attribute line, matching the link's indentation.
-        (insert (make-string indent ?\s) "#+ATTR_ORG: :width 400\n")
-        (setq end (1- (point)) beg (- end 3)))
-      (if (bound-and-true-p evil-local-mode)
-          (progn (goto-char beg)
-                 (evil-visual-char)
-                 (goto-char (1- end)))   ; evil visual is inclusive
-        (goto-char end)
-        (push-mark beg t t))))
-  (defun my/org-image-width-yas ()
-    (interactive)
-    (forward-line 0)
-    (open-line 1)
-    (yas-expand-snippet "#+ATTR_ORG: :width ${1:400}"))
-
-  (defun my/org-img-dir ()
-    "Directory that img: links point to, from `org-link-abbrev-alist'."
-    (file-name-directory (expand-file-name (org-link-expand-abbrev "img:x"))))
-
-  (defun my/org-referenced-images ()
-    "Return a hash table of every name used in an img: link under `my/notes-dir'."
-    (let ((refs (make-hash-table :test #'equal))
-          (files (directory-files-recursively
-                  (expand-file-name my/notes-dir)
-                  "\\.org\\(_archive\\)?\\'" nil
-                  ;; Skip hidden directories such as .git
-                  (lambda (d) (not (string-prefix-p "." (file-name-nondirectory d)))))))
-      (with-temp-buffer
-        (dolist (f files)
-          (erase-buffer)
-          (insert-file-contents f)
-          (goto-char (point-min))
-          (while (re-search-forward "\\[\\[img:\\([^]]+\\)\\]" nil t)
-            (puthash (match-string 1) t refs))))
-      refs))
-
-  (defun my/org-clean-unused-images ()
-    "Delete images in the img: directory that no Org file links to.
-Shows the list and asks before deleting. Files go to the system trash."
-    (interactive)
-    ;; Links that exist only in unsaved buffers would otherwise be missed.
-    (save-some-buffers nil (lambda () (derived-mode-p 'org-mode)))
-    (let* ((dir (my/org-img-dir))
-           (refs (my/org-referenced-images))
-           (unused (seq-remove
-                    (lambda (f)
-                      (or (gethash (file-relative-name f dir) refs)
-                          (string-prefix-p "." (file-name-nondirectory f))))
-                    (directory-files-recursively dir ""))))
-      (if (null unused)
-          (message "No unused images in %s" dir)
-        (with-output-to-temp-buffer "*Unused images*"
-          (dolist (f unused)
-            (princ (concat (file-relative-name f dir) "\n"))))
-        (if (yes-or-no-p (format "Move %d unused image(s) to trash? " (length unused)))
-            (let ((delete-by-moving-to-trash t))
-              (dolist (f unused) (delete-file f t))
-              (message "Moved %d image(s) to trash" (length unused)))
-          (message "Nothing deleted")))))
-
-  (evil-define-key 'normal org-mode-map (kbd "z w") #'my/org-image-width)
-  ;; }}}
-
-  (custom-set-faces
-   '(org-agenda-dimmed-todo-face ((t (:inverse-video nil :box nil :weight normal))))
-   )
-  ;; Icons for org-link-beautify
-  (use-package all-the-icons
-    :if (or (display-graphic-p) (server-mode)))
-
-  (use-package org-link-beautify
-    :after (org all-the-icons org-tempo) ;; org-tempo is needed, else org-link-beautify breaks
-    :custom
-    (org-link-preview-include-descriptive t)
-    ;; Increase performance
-    (org-element-use-cache t)
-    :config
-    (org-link-beautify-mode 1)
-
-    ;; Beautify files
-    (use-package boxquote
-      :ensure t)
-
-    ;; Preview images for files
-    (defvar my/org-link-file-preview-orig nil
-      "Original org-link-beautify :preview function for file: links.")
-
-    ;; Show preview for these files
-    (defvar my/org-link-rich-preview-regexp
-      (rx "." (or "png" "jpg" "jpeg" "gif" "svg" "webp"
-                  "pdf" "epub" "mp4" "mkv" "webm" "mp3" "flac")
-          eos)
-      "File links matching this get org-link-beautify's full preview.")
-
-
-    (defun my/org-link-file-preview (ov path link)
-      "Native Org preview for images, beautify for other media, icon + description otherwise.
-Plain (unbracketed) links are left as raw text."
-      (unless (eq (org-element-property :format link) 'plain)
-        (cond
-         ;; Images: Org's own handler (respects `org-image-actual-width')
-         ((string-match-p (image-file-name-regexp) path)
-          (org-link-preview-file ov path link))
-         ;; PDFs, video, audio...: org-link-beautify's handler
-         ((and my/org-link-file-preview-orig
-               (string-match-p my/org-link-rich-preview-regexp (downcase path)))
-          (funcall my/org-link-file-preview-orig ov path link))
-         ;; Everything else: icon + description
-         (t
-          (let* ((file (expand-file-name path))
-                 (icon (cond
-                        ((file-directory-p file) (nerd-icons-icon-for-dir file))
-                        ((and (file-executable-p file) (not (file-name-extension file)))
-                         (nerd-icons-codicon "nf-cod-terminal"))
-                        (t (nerd-icons-icon-for-file file))))
-                 (cb (org-element-property :contents-begin link))
-                 (ce (org-element-property :contents-end link))
-                 (desc (if (and cb ce)
-                           (buffer-substring-no-properties cb ce)
-                         (let ((opt (org-element-property :search-option link)))
-                           (concat (abbreviate-file-name path)
-                                   (when opt (concat "::" opt)))))))
-            (overlay-put ov 'display
-                         (concat icon " " (propertize desc 'face 'org-link)))
-            t)))))
-
-    (defun my/org-link-install-file-preview ()
-      (let ((current (org-link-get-parameter "file" :preview)))
-        (unless (eq current #'my/org-link-file-preview)
-          (setq my/org-link-file-preview-orig current)
-          (org-link-set-parameters "file" :preview #'my/org-link-file-preview))))
-
-    (add-hook 'org-mode-hook #'my/org-link-install-file-preview 90)
-
-    (defun my/org-refresh-image-previews ()
-      "Re-preview only image links; leave beautified links untouched."
-      (when org-link-preview-overlays
-        (dolist (ov (copy-sequence org-link-preview-overlays))
-          (when (and (overlay-buffer ov)
-                     (eq (car-safe (overlay-get ov 'display)) 'image))
-            (let ((b (overlay-start ov))
-                  (e (overlay-end ov)))
-              (image-flush (overlay-get ov 'display)) ; reload from disk
-              (delete-overlay ov)
-              (org-link-preview-region t nil b e)))))
-      nil) ; nil so C-c C-c still does its normal job
-
-    (add-hook 'org-ctrl-c-ctrl-c-hook #'my/org-refresh-image-previews)
-
-    (setq org-startup-with-link-previews nil)
-    (setq org-link-descriptive nil)
-    ;; Agenda buffers: show descriptive links
-    (add-hook 'org-agenda-mode-hook
-              (lambda ()
-                (setq-local org-link-descriptive t)))
-
-    ;; Disable PDF file preview
-    (advice-add 'org-link-beautify-preview-file-pdf :override
-                (lambda (ov path link)
-                  (org-link-beautify-iconify ov path link)))
-
-    ;; Beautify links as they get inserted
-    (defun my/org-link-preview-guard (ov after &rest _)
-      "Remove preview overlay OV before text is inserted at its start."
-      (unless after (delete-overlay ov)))
-
-    (defun my/org-internal-link-previews (beg end)
-      "Icon + description overlays for [[*heading]] and [[#custom-id]] links."
-      (save-excursion
-        (goto-char beg)
-        (while (re-search-forward org-link-bracket-re end t)
-          (let* ((mb (match-beginning 0))
-                 (me (match-end 0))
-                 (path (match-string-no-properties 1))
-                 (desc (match-string-no-properties 2))
-                 (icon (pcase (and (> (length path) 0) (aref path 0))
-                         (?* (nerd-icons-mdicon "nf-md-format_header_pound"))
-                         (?# (nerd-icons-mdicon "nf-md-pound")))))
-            (when (and icon
-                       ;; skip half-edited links that swallowed the next line
-                       (not (string-match-p "\n" (buffer-substring-no-properties mb me)))
-                       (not (seq-some (lambda (o) (overlay-get o 'my/internal-link))
-                                      (overlays-in mb me))))
-              (let ((ov (make-overlay mb me)))
-                (overlay-put ov 'my/internal-link t)
-                (overlay-put ov 'evaporate t)
-                (overlay-put ov 'display
-                             (concat icon " "
-                                     (propertize (or desc (substring path 1))
-                                                 'face 'org-link)))
-                (my/org-link-truncate-display ov)
-                ;; remove the overlay when you type in front of it or edit inside it
-                (overlay-put ov 'insert-in-front-hooks (list #'my/org-link-preview-guard))
-                (overlay-put ov 'modification-hooks (list #'my/org-link-preview-guard))))))))
-
-    (defvar my/org-link-preview-max-width 90
-      "Truncate beautified link display strings longer than this.")
-
-    (defun my/org-link-truncate-display (ov)
-      "Shorten OV's display string so it stays on one screen line."
-      (let ((d (overlay-get ov 'display)))
-        (when (and (stringp d)
-                   (> (string-width d) my/org-link-preview-max-width))
-          (overlay-put ov 'help-echo d)
-          (overlay-put ov 'display
-                       (truncate-string-to-width
-                        d my/org-link-preview-max-width nil nil "…")))))
-
-    (defun my/org-transclude-link-previews (beg end)
-      "Preview links inside #+transclude: keywords, which Org doesn't parse as links."
-      (save-excursion
-        (goto-char beg)
-        (while (re-search-forward "^[ \t]*#\\+transclude:[ \t]*" end t)
-          (when (looking-at org-link-bracket-re)
-            (let* ((mb (match-beginning 0))
-                   (me (match-end 0))
-                   (link (save-excursion (goto-char mb) (org-element-link-parser)))
-                   (preview (and link
-                                 (org-link-get-parameter
-                                  (org-element-property :type link) :preview))))
-              (when (and preview
-                         (not (string-match-p "\n" (buffer-substring-no-properties mb me)))
-                         (not (seq-some (lambda (o) (overlay-get o 'my/internal-link))
-                                        (overlays-in mb me))))
-                (let ((ov (make-overlay mb me)))
-                  (overlay-put ov 'my/internal-link t) ; reuse: toggle + dedupe logic
-                  (overlay-put ov 'evaporate t)
-                  (overlay-put ov 'insert-in-front-hooks (list #'my/org-link-preview-guard))
-                  (overlay-put ov 'modification-hooks (list #'my/org-link-preview-guard))
-                  (if (funcall preview ov (org-element-property :path link) link)
-                      ;; (my/org-link-truncate-display ov)
-                      (delete-overlay ov)))))))))
-
-    (defun my/org-link--preview-span (mb me)
-      "Ensure the link at MB..ME has exactly one preview covering it.
-Delete leftover previews from half-edited links inside the span."
-      (let (exact)
-        (dolist (o (overlays-in mb me))
-          (when (and (or (overlay-get o 'org-image-overlay)
-                         (memq o org-link-preview-overlays))
-                     (/= (overlay-start o) (overlay-end o)))
-            (if (and (= (overlay-start o) mb) (= (overlay-end o) me))
-                (setq exact t)
-              (delete-overlay o))))
-        (unless exact
-          (org-link-preview-region t nil mb me))))
-
-    (defun my/org-link-preview-jit (beg end)
-      "Preview Org links on the lines covering BEG..END when jit-lock fontifies them."
-      (when (derived-mode-p 'org-mode)
-        (condition-case err
-            (save-excursion
-              (let ((lbeg (progn (goto-char beg) (line-beginning-position)))
-                    (lend (progn (goto-char end) (line-end-position))))
-                (when (< lbeg lend)
-                  ;; Only preview links that don't have a preview yet
-                  (goto-char lbeg)
-                  (while (re-search-forward org-link-any-re lend t)
-                    (let ((mb (match-beginning 0))
-                          (me (match-end 0)))
-                      (my/org-link--preview-span mb me)
-                      (goto-char me)))
-                  (when (bound-and-true-p org-link-beautify-mode)
-                    (my/org-internal-link-previews lbeg lend)
-                    (my/org-transclude-link-previews lbeg lend))
-                  (dolist (ov (overlays-in lbeg lend))
-                    (when (memq ov org-link-preview-overlays)
-                      (if (save-excursion
-                            (goto-char (overlay-start ov))
-                            (search-forward "\n" (overlay-end ov) t))
-                          (delete-overlay ov)
-                        (my/org-link-truncate-display ov)
-                        (unless (overlay-get ov 'insert-in-front-hooks)
-                          (overlay-put ov 'insert-in-front-hooks
-                                       (list #'my/org-link-preview-guard)))))))))
-          (error (message "[preview-jit] error: %S" err)))))
-
-    ;; Keep the truncation working post processesing (e.g., toggling image)
-    (defun my/org-link-preview-postprocess (&rest _)
-      "Truncate and guard link previews after Org creates them."
-      (dolist (buf (buffer-list))
-        (with-current-buffer buf
-          (when (and (derived-mode-p 'org-mode) org-link-preview-overlays)
-            (dolist (ov org-link-preview-overlays)
-              (when (overlay-buffer ov)
-                (my/org-link-truncate-display ov)
-                (unless (overlay-get ov 'insert-in-front-hooks)
-                  (overlay-put ov 'insert-in-front-hooks
-                               (list #'my/org-link-preview-guard)))))))))
-
-    (advice-add 'org-link-preview--process-queue :after #'my/org-link-preview-postprocess)
-
-    (add-hook 'org-mode-hook
-              (lambda ()
-                (jit-lock-register #'my/org-link-preview-jit)))
-
-    (defun my/org-link-beautify-toggle ()
-      "Keep custom previews in sync with `org-link-beautify-mode'."
-      (when org-link-beautify-mode
-        (my/org-link-install-file-preview))
-      (dolist (buf (buffer-list))
-        (with-current-buffer buf
-          (when (derived-mode-p 'org-mode)
-            (save-restriction
-              (widen)
-              (if org-link-beautify-mode
-                  (progn
-                    (my/org-internal-link-previews (point-min) (point-max))
-                    (my/org-transclude-link-previews (point-min) (point-max)))
-                (remove-overlays (point-min) (point-max) 'my/internal-link t)))))))
-
-    (add-hook 'org-link-beautify-mode-hook #'my/org-link-beautify-toggle)
-
-    (defun add-icons (_ov _path link)
-      "Return custom icons for some link types, nil for the rest."
-      (let ((path (org-element-property :path link)))
-        (pcase (org-element-property :type link)
-          ("tb"           (nerd-icons-flicon "nf-linux-thunderbird"))
-          ("gls"          (nerd-icons-mdicon "nf-md-book_search"))
-          ;; Strip "::44" so the extension decides the icon (pdf, epub, djvu...)
-          ("doc"          (nerd-icons-icon-for-file (car (split-string path "::"))))
-          ;; Site icon for GitHub, YouTube, etc., a generic one otherwise
-          ("web"          (nerd-icons-icon-for-url (car (split-string path "::")))))))
-
-
-    (advice-add 'org-link-beautify--return-icon :before-until #'add-icons)
-    (org-link-set-parameters
-     "tb"  ; short prefix
-     :follow (lambda (message-id)
-               (start-process "thunderbird" nil "thunderbird" "-mail" (concat "mid:" message-id))
-               (start-process "bash" nil "bash" "-ic" "thunderbird")
-               )
-     )
-    )
-
-  ;; Beautify table
-  (use-package textui
-    :straight (textui :type git :host github :repo "yibie/textui"))
-
-  (use-package org-table-widget
-    :straight (org-table-widget :type git :host github :repo "yibie/org-table-widget")
-    :after org
-    :hook (org-mode . org-table-widget-mode)
-    :config
-    (require 'org-table-widget-max-width)
-    (setq my/org-table-widget-max-column-width 80)
-
-    (setq org-table-widget-link-beautify-images t)
-    (require 'org-table-widget-link-beautify)
-    )
-
-  (defun my/open-super-agenda ()
-    (interactive)
-    (unless (get-buffer "*elfeed-search*")
-      (progn (org-agenda nil "a") (delete-other-windows))))
-
-  (add-hook 'emacs-startup-hook
-            (lambda ()
-              (run-with-idle-timer 0.5 nil #'my/open-super-agenda)))
-
-  (set-face-attribute 'org-agenda-clocking nil :background "light gray" :box '(:color "light gray"))
-  '(org-document-info ((t (:foreground "dark orange"))))
-
-  (defun my/top-heading-title ()
-    "Category or top-level heading title for the entry at point (Org buffer)."
-    (save-excursion
-      (while (org-up-heading-safe))
-      (let ((category (org-entry-get nil "CATEGORY"))
-            (file-name (file-name-sans-extension (buffer-name)))
-            (title (org-get-heading t t t t)))
-        (truncate-string-with-ellipsis
-         (if (member category (list nil "" file-name)) (or title "") category)
-         24))))
-
-  (defun get-top-heading-in-block ()
-    "Top-level heading (or category) for use in `org-agenda-prefix-format'."
-    (cond
-     ;; Normal case: Org evaluates the prefix in the source buffer, at the heading.
-     ((and (derived-mode-p 'org-mode) (org-at-heading-p))
-      (my/top-heading-title))
-     ;; In the agenda buffer (e.g. redraw after clock-in): follow the line's marker.
-     ((and (derived-mode-p 'org-agenda-mode) (org-get-at-bol 'org-hd-marker))
-      (org-with-point-at (org-get-at-bol 'org-hd-marker)
-        (my/top-heading-title)))
-     ;; Time-grid lines and anything else.
-     (t "")))
-  (defun my/org-agenda-s-or-d-prefix ()
-    "Return plain prefix 'S: MM-DD Ddd' or 'D: MM-DD Ddd' or \"\"."
-    (let ((s (org-entry-get nil "SCHEDULED"))
-          (d (org-entry-get nil "DEADLINE")))
-      (cond
-       (s (format "S: %s"
-                  (format-time-string "%m-%d %a"
-                                      (org-time-string-to-time s))))
-       (d (format "D: %s"
-                  (format-time-string "%m-%d %a"
-                                      (org-time-string-to-time d))))
-       (t ""))))
-
-  ;; faces
-  (defface my-org-agenda-scheduled-face
-    '((t :foreground "DarkBlue" :weight bold))
-    "Face for scheduled prefix in agenda.")
-
-  (defface my-org-agenda-deadline-face
-    '((t :foreground "Firebrick" :weight bold))
-    "Face for deadline prefix in agenda.")
-  ;; finalize hook: colorize the prefixes in the built agenda buffer
-  (defun my/org-agenda-colorize-s-d-prefix ()
-    "Apply faces to `S:` / `D:` prefixes produced by `my/org-agenda-s-or-d-prefix`."
-    (when (derived-mode-p 'org-agenda-mode)
-      (let ((inhibit-read-only t))
-        (save-excursion
-          (goto-char (point-min))
-          ;; match "S: 09-22 Mon" or "D: 09-30 Tue"
-          (while (re-search-forward "\\(S: \\|D: \\)[0-9]\\{2\\}-[0-9]\\{2\\} [A-Za-z]+"
-                                    nil t)
-            (let ((type (match-string 1))
-                  (beg (match-beginning 0))
-                  (end (match-end 0)))
-              (add-text-properties
-               beg end `(face ,(if (string= type "S: ")
-                                   'my-org-agenda-scheduled-face
-                                 'my-org-agenda-deadline-face)))))))))
-
-  (add-hook 'org-agenda-finalize-hook #'my/org-agenda-colorize-s-d-prefix)
-
-  (setq org-agenda-current-time-string "---*> now <*---"
-        org-agenda-time-grid '((weekly today require-timed)
-                               (800 1000 1200 1400 1600 1800 2000)
-                               "…  " "---------------")
-        org-agenda-prefix-format '((agenda . " %-24:(get-top-heading-in-block)  %12t  %s %-4e")
-                                   (todo . " %-24:(get-top-heading-in-block) %-4e ")
-                                   (tags . " %-24:(get-top-heading-in-block) %-6e")
-                                   (search . " %-24:(get-top-heading-in-block) %-6e")))
-
-  ;; Save org buffers after quiting agenda mode
-  (advice-add 'org-agenda-quit :before #'(lambda () (interactive) (let ((inhibit-message t)) (org-save-all-org-buffers))))
-
-  ;; Don't show logs at startup
-  (setq org-agenda-start-with-log-mode nil)
-  ;; Don't show repeated tasks in the future
-  (setq org-agenda-show-future-repeats nil)
-  ;; Show closed items, not the clocked ones
-  (setq org-agenda-log-mode-items '(closed clock))
-  (setq org-log-done 'time)
-  (setq org-log-into-drawer t)
-  (setq org-log-repeat nil) ;; Don't add done repeated task time done
-  ;; Show today's clocked report
-  (setq org-clock-clocktable-default-properties '(:maxlevel 2 :narrow 40! :link t :sort (5 . ?t) :fileskip0 t :stepskip0 t :scope agenda :block today :properties ("Effort")))
-  ;; Persist clock history on Emacs close
-  (org-clock-persistence-insinuate)
-  (setq org-clock-persist t)
-  (setq org-effort-durations '(("m" . 1) ("h" . 60) ("d" . 1440) ("w" . 10080) ("mon" . 43200) ("y" . 525960.0)))
-  (setq org-global-properties
-        '(("COLUMNS". "%50ITEM(Task) %2PRIORITY %5Effort(Effort){:} %5CLOCKSUM(Spent)")
-          ("TYPE_ALL" . "activity hub standalone")))
-
-  ;; Make the key itself show up in the key prompt, even in files that don't use it yet
-  (add-to-list 'org-default-properties "TYPE")
-
-  (defun my/org-clock-save-buffer ()
-    "Save the buffer after a clock event, if it has a file and is modified."
-    (when (and (buffer-file-name) (buffer-modified-p))
-      (save-buffer)))
-  (add-hook 'org-clock-in-hook #'my/org-clock-save-buffer)
-  (add-hook 'org-clock-out-hook #'my/org-clock-save-buffer)
-  (add-hook 'org-clock-cancel-hook #'my/org-clock-save-buffer)
-
-  ;; Convert effort to HH:MM format
-  (defun org-normalize-effort ()
-    "Convert effort to HH:MM format in Org mode without causing recursion."
-    (when (org-entry-get nil "Effort")
-      (let ((inhibit-org-property-changed-functions t)
-            (effort (org-duration-from-minutes
-                     (org-duration-to-minutes (org-entry-get nil "Effort")))))
-        (org-entry-put nil "Effort" effort))))
-
-  ;; For repeated tasks having ADJUST_TO_WEEKEND property
-  ;; adjust the repeated date to a weekend
-  (defun my/org-adjust-to-weekend (date)
-    "Adjust DATE to the next weekend if it falls on a weekday."
-    (let* ((day (calendar-day-of-week (calendar-gregorian-from-absolute (org-time-string-to-absolute date)))))
-      (cond
-       ;; If Monday to Friday, shift to Saturday
-       ((and (>= day 1) (<= day 5))
-        (format-time-string "<%Y-%m-%d %a>" (time-add (org-time-string-to-time date) (days-to-time (- 6 day)))))
-       ;; If Saturday or Sunday, leave as is
-       (t date))))
-
-  (defun my/org-first-weekend-of-next-month ()
-    "Return timestamp string for the first weekend (Sat/Sun) of the next month."
-    (let* ((now (current-time))
-           (decoded (decode-time now))
-           (month (nth 4 decoded))
-           (year (nth 5 decoded))
-           ;; Move to first day of next month
-           (first-next-month (encode-time 0 0 0 1 (1+ month) year)))
-      ;; Loop through first 7 days of next month to find Sat or Sun
-      (cl-loop for i from 0 to 6
-               for date = (time-add first-next-month (days-to-time i))
-               for dow = (string-to-number (format-time-string "%u" date)) ; 6=Sat, 7=Sun
-               when (or (= dow 6) (= dow 7))
-               return (format-time-string (org-time-stamp-format) date))))
-
-  (defun my/org-adjust-repeater-to-weekend ()
-    "When a repeater updates, adjust it to the next weekend if it falls on a weekday."
-    (when (org-entry-get nil "FIRST_WEEKEND_REPEAT")
-      (let ((new-date (my/org-first-weekend-of-next-month)))
-        (org-entry-put nil "SCHEDULED" new-date)))
-    (when (org-entry-get nil "ADJUST_TO_WEEKEND")
-      (let* ((scheduled (org-entry-get nil "SCHEDULED"))
-             (deadline (org-entry-get nil "DEADLINE")))
-        (when scheduled
-          (org-entry-put nil "SCHEDULED" (my/org-adjust-to-weekend scheduled)))
-        (when deadline
-          (org-entry-put nil "DEADLINE" (my/org-adjust-to-weekend deadline))))))
-
-  (add-hook 'org-todo-repeat-hook #'my/org-adjust-repeater-to-weekend)
-
-  (defvar inhibit-org-property-changed-functions nil
-    "Prevent org-property-changed-functions from being triggered.")
-
-  (defun org-effort-normalization-hook (property _value)
-    "Normalize effort format when the Effort property is modified."
-    (when (and (string= property "Effort")
-               (not inhibit-org-property-changed-functions))
-      (org-normalize-effort)))
-
-  (add-hook 'org-property-changed-functions 'org-effort-normalization-hook)
-
-  ;; Remove space before header
-  (setq org-super-agenda-header-prefix "")
-
-  ;; Agenda setup
-  ;; Date for one week from today; used for deadline
-  (setq one-week-from-today (format-time-string "%Y-%m-%d" (org-read-date nil t "+1w")))
-  ;; Move habit bar
-  (setq org-habit-graph-column 60)
-  (add-to-list 'org-default-properties "SKIP_IN_A_WEEK") ;; Property to ignore tasks in agenda
-  (setq org-agenda-custom-commands
-        '(("a" "Default agenda"
-           (
-            (agenda ""
-                    ((org-agenda-span 'day)
-                     (org-agenda-prefix-format '((agenda . " %?-24:(get-top-heading-in-block)%?-12t%?-s %4e ")))
-                     (org-super-agenda-groups
-                      '((:name none
-                               :time-grid t
-                               :scheduled today
-                               :scheduled past)
-                        (:discard (:anything))
-                        ))))
-            (alltodo ""
-                     (
-                      (org-agenda-overriding-header "")
-                      (org-agenda-sorting-strategy '(timestamp-up))
-                      (org-agenda-prefix-format '((todo . " %-22:(get-top-heading-in-block) %13(my/org-agenda-s-or-d-prefix)  %-4e ")))
-                      (org-super-agenda-groups
-                       '(
-                         (:discard (:scheduled today))
-                         (:name "Tasks" :todo "NEXT")
-                         (:discard (:anything))
-                         ))))
-            (agenda nil
-                    (
-                     (org-agenda-span 'day)
-                     (org-super-agenda-header-separator "")
-                     (org-agenda-format-date "")
-                     (org-deadline-warning-days 7)
-                     (org-agenda-prefix-format '((agenda . " %-24(get-top-heading-in-block)%s %4e ")))
-                     (org-agenda-deadline-leaders '("Deadline: " "(%1dd.)" "%2d d. ago: "))
-                     (org-super-agenda-groups
-                      `((:discard (:log closed))
-                        (:discard (:scheduled t))
-                        (:name "Deadline"
-                               :and (:deadline (before ,one-week-from-today) :not (:todo "BLOCKED")))
-                        (:discard (:anything))
-                        ))))
-            (alltodo ""
-                     (
-                      (org-agenda-sorting-strategy '(timestamp-up))
-                      (org-agenda-prefix-format '((todo . " %-22:(get-top-heading-in-block) %13(my/org-agenda-s-or-d-prefix)  %-4e ")))
-                      (org-agenda-overriding-header "")
-                      (org-super-agenda-groups
-                       '(
-                         (:discard (:todo "NEXT" :scheduled today))
-                         (:name "Blocked" :todo "BLOCKED")
-                         (:name "High priority"
-                                :priority "A")
-                         (:name "Capture"
-                                :file-path ".*capture.org")
-                         (:name "Tasks" :and (:file-path ".*/tasks.org" :not (:property "SKIP_IN_A_WEEK")))
-                         (:discard (:anything))
-                         ))))
-            (alltodo ""
-                     (
-                      (org-agenda-overriding-header "")
-                      (org-agenda-sorting-strategy '(timestamp-up))
-                      (org-agenda-prefix-format '((todo . " %-22:(get-top-heading-in-block) %13(my/org-agenda-s-or-d-prefix)  %-4e ")))
-                      (org-super-agenda-groups
-                       `((:discard (:scheduled today :priority "A"))
-                         (:name "In a week" :and (:scheduled (before ,one-week-from-today) :not (:property "SKIP_IN_A_WEEK") :not (:todo "NEXT") :not (:file-path ".*/tasks.org") :not (:file-path ".*/other_tasks.org") :not (:file-path ".*/capture.org")))
-                         (:discard (:anything))
-                         ))))
-            ))
-          ("o" "Others"
-           ((alltodo ""
-                     (
-                      (org-agenda-prefix-format '((todo . " %-5e")))
-                      (org-agenda-overriding-header "")
-                      (org-super-agenda-header-separator "")
-                      (org-super-agenda-groups
-                       '(
-                         (:name "Capture"
-                                :file-path ".*capture.org")
-                         (:name "\nTasks"
-                                :file-path ".*/tasks.org")
-                         (:discard (:anything))
-                         ))))
-            (todo "DONE" ((org-agenda-overriding-header "\nCompleted")))
-            (todo "CANCELED" ((org-agenda-overriding-header "\nCanceled")))
-            ))
-          ("c" "Calendar"
-           (
-            (agenda ""
-                    ((org-agenda-prefix-format '((agenda . " %-24(get-top-heading-in-block)  %?-12t%s %4e "))))
-                    )))
-          ))
-
-  (use-package org-super-agenda
-    ;; Should be loaded at the start
-    :init (org-super-agenda-mode)
-    :config
-    ;; Open parent element when switching from agenda
-    (advice-add 'org-agenda-switch-to :after
-                #'(lambda ()
-                    (bookmark-set "agenda")
-                    (org-up-element)
-                    (org-up-element)
-                    (evil-toggle-fold)
-                    (evil-toggle-fold)
-                    (bookmark-jump "agenda")
-                    ))
-
-    ;; Truncate lines in agenda buffer
-    (add-hook 'org-agenda-finalize-hook (lambda () (interactive) (let ((inhibit-message t)) (setq truncate-lines t))))
-
-    (defun my/org-agenda-goto-smart ()
-      "Go to org heading, reusing window if file is already visible.
-      If the target buffer is already visible in another window, close the agenda window."
-      (interactive)
-      (let* ((marker (or (org-get-at-bol 'org-marker)
-                         (org-agenda-error)))
-             (buffer (marker-buffer marker))
-             (pos (marker-position marker))
-             (window (get-buffer-window buffer))
-             (agenda-window (selected-window)))
-        (if window
-            ;; Buffer already visible, switch to that window and close agenda
-            (progn
-              (select-window window)
-              (delete-window agenda-window))
-          ;; Buffer not visible, use current window
-          (switch-to-buffer buffer))
-        (goto-char pos)
-        (org-show-context 'agenda)
-        (recenter)))
-
-    (with-eval-after-load 'org
-      (with-eval-after-load 'evil
-        (defun my/org-agenda-evil-bindings ()
-          ;; 1) Normal agenda buffer bindings: buffer-local to this agenda buffer
-          (evil-local-set-key 'motion (kbd "q") #'org-agenda-quit)
-          (evil-local-set-key 'motion (kbd "C-h") #'evil-window-left)
-          (evil-local-set-key 'motion (kbd "C-l") #'evil-window-right)
-          (evil-local-set-key 'motion (kbd "C-j") #'my/org-agenda-goto-smart)
-          (evil-local-set-key 'motion (kbd "C-m") #'my/org-agenda-goto-smart)
-          (evil-local-set-key 'motion (kbd "<return>") #'my/org-agenda-goto-smart)
-          (evil-local-set-key 'motion (kbd "gj") #'org-agenda-next-item)
-          (evil-local-set-key 'motion (kbd "gk") #'org-agenda-previous-item)
-          (evil-local-set-key 'motion (kbd "gx") #'org-open-at-point-global)
-
-          ;; 2) Super-agenda *header* bindings: buffer-local copy of the header map
-          (when (boundp 'org-super-agenda-header-map)
-            (setq-local org-super-agenda-header-map
-                        (copy-keymap org-super-agenda-header-map))
-            (evil-define-key 'motion org-super-agenda-header-map
-              (kbd "q") #'org-agenda-quit
-              (kbd "C-h") #'evil-window-left
-              (kbd "C-l") #'evil-window-right
-              (kbd "C-j") #'my/org-agenda-goto-smart
-              (kbd "C-m") #'my/org-agenda-goto-smart
-              (kbd "<return>") #'my/org-agenda-goto-smart
-              (kbd "gj") #'org-agenda-next-item
-              (kbd "gk") #'org-agenda-previous-item
-              (kbd "gx") #'org-open-at-point-global)))
-
-        (add-hook 'org-agenda-mode-hook #'my/org-agenda-evil-bindings)))
-    (setq org-super-agenda-header-map (make-sparse-keymap))
-    )
-
-  (setq org-capture-templates
-        `(("d" "default" entry (file ,(concat my/notes-dir "/capture.org"))
-           "* TODO %?\n")))
-
-  ;; Clocking
-  (setq ;; Resume when clocking into task with open clock
-   org-clock-in-resume t
-   ;; Remove log if task was clocked for 0:00 (accidental clocking)
-   org-clock-out-remove-zero-time-clocks t
-   ;; The default value (5) is too conservative.
-   org-clock-history-length 20
-   ;; Only today's clocked time is considered
-   ;; org-clock-mode-line-total 'today
-   )
-
-  (defun my/org-clock-sum-today-current-entry ()
-    (save-restriction
-      (org-narrow-to-subtree)
-      (let* ((today (format-time-string "%Y-%m-%d"))
-             (tstart (concat today " 00:00"))
-             (tend   (concat today " 23:59")))
-        (org-clock-sum tstart tend))))
-
-  ;; Clock in clock out hooks with the bar
-  (defun my/add-clock-tmp-file ()
-    (let* ((today-mins (save-restriction
-                         (org-narrow-to-subtree)
-                         (let* ((today  (format-time-string "%Y-%m-%d"))
-                                (tstart (concat today " 00:00"))
-                                (tend   (concat today " 23:59")))
-                           (org-clock-sum tstart tend))))
-           (lines (list (org-get-heading t t t t)
-                        (or (org-entry-get nil "Effort") "")
-                        (substring-no-properties (org-clock-get-clock-string))
-                        (format "%s" today-mins)
-                        (what-line)
-                        (or (buffer-file-name) ""))))
-      (with-temp-file "/tmp/org_current_task"
-        (insert (mapconcat (lambda (s) (concat s " ")) lines "\n") "\n"))))
-
-  (defun my/org-clock-out-done ()
-    "Clock out and switch state of task to done"
-    (interactive)
-    (setq org-clock-out-switch-to-state "DONE")
-    (org-clock-out)
-    (setq org-clock-out-switch-to-state "TODO"))
-
-  (defun my/get-org-scheduled-time-range (s)
-    "Transform `SCHEDULED: <DATE DAY HH:MM-HH:MM>` in string S to
-   `SCHEDULED: <DATE DAY HH:MM>`."
-    (when (stringp s)
-      (replace-regexp-in-string
-       "<\\([^>]+\\) [0-9]\\{2\\}:[0-9]\\{2\\}-\\([0-9]\\{2\\}:[0-9]\\{2\\}\\)>"
-       "<\\1 \\2>"
-       s)))
-
-  (defun my/org-goto-next-scheduled ()
-    "Go to the next entry with the closest future scheduled timestamp (including time) from all Org files in the agenda."
-    (interactive)
-    (let ((closest-entry nil)
-          (closest-timestamp (time-add (current-time) (days-to-time 365)))) ; Initialize with a far future timestamp
-
-      ;; Read the list of files from the file specified by org-agenda-files
-      (with-temp-buffer
-        (insert-file-contents org-agenda-files)
-        (setq org-agenda-file-list (split-string (buffer-string) "\n" t)))
-
-      ;; Iterate over each file in the Org agenda file list
-      (dolist (file org-agenda-file-list)
-        (with-current-buffer (find-file-noselect file)
-          ;; Iterate over each entry in the buffer
-          (org-map-entries
-           (lambda ()
-             (let* (
-                    ;; (scheduled (org-entry-get nil "SCHEDULED"))
-                    (scheduled (my/get-org-scheduled-time-range (org-entry-get nil "SCHEDULED")))
-                    (timestamp (and scheduled (org-time-string-to-time scheduled))))
-               ;; Compare the timestamp (with time) with the closest-timestamp and future timestamps
-               (when (and timestamp
-                          (time-less-p (current-time) timestamp)
-                          (time-less-p timestamp closest-timestamp)
-                          (string-match-p "[0-9]+:[0-9]+" scheduled))
-                 (setq closest-entry (point-marker))
-                 (setq closest-timestamp timestamp)))))))
-
-      ;; Go to the closest entry if found
-      (if closest-entry
-          (progn
-            (switch-to-buffer (marker-buffer closest-entry))
-            (goto-char (marker-position closest-entry))
-            (org-reveal) (org-fold-show-entry) (org-fold-show-children)
-            )
-        (message "No entry found with a future scheduled timestamp including time."))))
-
-  (add-hook 'org-clock-in-hook #'my/add-clock-tmp-file)
-
-  (dolist (advice '(org-clock-out
-                    org-clock-cancel))
-    (advice-add advice :before #'(lambda (&rest pos) (shell-command "/bin/rm /tmp/org_current_task 2> /dev/null")))
-    )
-
-  (defun my/org-toggle-last-clock (arg)
-    "Toggles last
-Clock out if an active clock is running (or cancel it if prefix ARG is non-nil).
-If no clock is active, then clock into the last item. See `org-clock-in-last' to
-see how ARG affects this command."
-    (interactive "P")
-    (require 'org-clock)
-    (cond ((org-clocking-p)
-           (if arg
-               (org-clock-cancel)
-             (org-clock-out)))
-          ((and (null org-clock-history)
-                (or (org-on-heading-p)
-                    (org-at-item-p))
-                (y-or-n-p "No active clock. Clock in on current item?"))
-           (org-clock-in))
-          ((org-clock-in-last arg))))
-
-
-  ;; Source code indentation
-  (setq org-src-preserve-indentation t
-        org-fontify-quote-and-verse-blocks t
-        org-src-fontify-natively t               ;; Syntax highlight in #+BEGIN_SRC blocks
-        org-confirm-babel-evaluate nil
-        org-src-tab-acts-natively t
-        org-edit-src-content-indentation 0)
-
+          (outline-next-heading))))))
+;; }}}
+
+;;;; Code blocks {{{
+(use-package org-src
+  :ensure nil
+  :defer t
+  :custom
+  (org-src-preserve-indentation t)
+  (org-src-content-indentation 0)
+  (org-src-fontify-natively t)
+  (org-src-tab-acts-natively t)
+  (org-fontify-quote-and-verse-blocks t)
+  (org-confirm-babel-evaluate nil)
+  :init
   (custom-set-faces
    '(org-block ((t (:inherit fixed-pitch :height 1.1))))
-   ;; Background is nil because org-block-end-line background shows in header
-   ;; Check https://github.com/doomemacs/themes/issues/453
+   ;; No background, because that of the end line also shows in the next heading.
+   ;; https://github.com/doomemacs/themes/issues/453
    '(org-block-begin-line ((t (:background unspecified :weight bold))))
-   '(org-block-end-line ((t (:background unspecified :weight bold))))
-   )
+   '(org-block-end-line ((t (:background unspecified :weight bold))))))
 
-  ;; Used by babel
-  (use-package deflate) ;; Needed by plantuml-mode
-  (use-package plantuml-mode
-    :config
-    (setq plantuml-executable-path "plantuml")
-    (setq plantuml-default-exec-mode 'executable)
-    (add-to-list 'org-src-lang-modes '("plantuml" . plantuml))
-    )
-  (use-package yaml-mode)
-  (use-package dockerfile-mode)
-  (use-package docker-compose-mode)
-  (use-package lua-mode)
-
-  (use-package ob-async)
-  (require 'ob-makefile)
-
-  ;; Run/highlight code using babel in org-mode
+(use-package ob
+  :ensure nil
+  :after org
+  :preface
+  (defun my/org-insert-mode-in-block (&rest _)
+    "Put point inside a block that was just inserted."
+    (newline)
+    (evil-previous-line))
+  :config
   (org-babel-do-load-languages
    'org-babel-load-languages
    '((python . t)
@@ -3134,40 +3013,52 @@ see how ARG affects this command."
      (plantuml . t)
      (makefile . t)
      (emacs-lisp . t)
-     (shell . t)
-     ))
+     (shell . t)))
+  (advice-add 'org-insert-structure-template :after #'my/org-insert-mode-in-block))
 
-  ;; Enables to add snippets for code blocks
-  (use-package org-tempo
-    :straight nil
-    :init
-    ;; Hack to make sure that preambles are added once only
-    ;; Init and emacs startup hooks doesn't work while using daemons
-    (unless (boundp 'preambles-flag)
-      (setq org-format-latex-header (concat org-format-latex-header "\n\\def\\orgpreview{}\n\\input{$HOME/.config/latex/preamble.tex}\n"))
-      )
-    (setq preambles-flag t)
-    :config
-    (add-to-list 'org-structure-template-alist '("shell" . "src sh"))
-    (add-to-list 'org-structure-template-alist '("bash" . "src bash"))
-    (add-to-list 'org-structure-template-alist '("py" . "src python"))
-    (add-to-list 'org-structure-template-alist '("scala" . "src scala"))
-    (add-to-list 'org-structure-template-alist '("markdown" . "src markdown"))
-    (add-to-list 'org-structure-template-alist '("sql" . "src sql"))
-    (add-to-list 'org-structure-template-alist '("elisp" . "src emacs-lisp"))
-    (add-to-list 'org-structure-template-alist '("lua" . "src lua"))
-    )
+;; #+begin_src ... :async
+(use-package ob-async
+  :after org)
 
-  ;; Fixes cutout shaded background in code blocks
-  (use-package org-block-wrap
-    :straight (org-block-wrap :host gitlab :repo "vegasharmon/org-block-wrap")
-    :hook (org-mode . org-block-wrap-mode))
+(use-package plantuml-mode
+  :defer t
+  :custom
+  (plantuml-executable-path "plantuml")
+  (plantuml-default-exec-mode 'executable)
+  :init
+  (with-eval-after-load 'org-src
+    (add-to-list 'org-src-lang-modes '("plantuml" . plantuml))))
 
-  ;; Go in the block with insert mode after inserting it
-  (advice-add 'org-insert-structure-template :after #'(lambda (orig-fun &rest args) (newline) (evil-previous-line)))
+;; Highlighting in code blocks, and for the files themselves
+(use-package yaml-mode
+  :defer t)
+(use-package dockerfile-mode
+  :defer t)
+(use-package docker-compose-mode        ; no longer on MELPA
+  :ensure (:host github :repo "meqif/docker-compose-mode")
+  :defer t)
+(use-package lua-mode
+  :ensure nil                           ; built in since Emacs 31
+  :defer t)
 
-  ;; To export to markdown
-  (require 'ox-md)
+;; Stops the block background from being cut off at wrapped lines
+(use-package org-block-wrap
+  :ensure (:host gitlab :repo "vegasharmon/org-block-wrap")
+  :hook (org-mode . org-block-wrap-mode))
+;; }}}
+
+;;;; Export {{{
+(use-package ox
+  :ensure nil
+  :defer t
+  :custom
+  (org-export-with-broken-links t)
+  (org-export-coding-system 'utf-8)
+  (org-export-preserve-breaks t)
+  (org-export-with-todo-keywords nil)
+  :preface
+  (defvar my/org-export-dir "/tmp/org_export/"
+    "Where LaTeX and PDF exports go, unless the file names another directory.")
 
   (defun my/org-to-clipboard-as-markdown ()
     "Export to clipboard as markdown"
@@ -3177,15 +3068,6 @@ see how ARG affects this command."
         (clipboard-kill-region (point-min) (point-max))
         (delete-window)
         (evil-exit-visual-state))))
-
-  ;; Exporting settings
-  (setq org-export-with-broken-links t
-        org-export-coding-system 'utf-8
-        org-export-preserve-breaks t
-        org-export-with-todo-keywords nil)
-
-  ;; Move org exported files to another directory
-  (defvar my/org-export-dir "/tmp/org_export/")
 
   (defun my/org-export-pdf-and-open ()
     "Export current Org buffer to PDF and open it."
@@ -3208,101 +3090,51 @@ see how ARG affects this command."
             (make-directory my/org-export-dir t)
             (funcall orig extension subtreep my/org-export-dir))
         (funcall orig extension subtreep pub-dir))))
+  :config
+  (require 'ox-md)
+  (advice-add 'org-export-output-file-name :around #'my/org-export-to-dir))
 
-  (advice-add 'org-export-output-file-name :around #'my/org-export-to-dir)
+;; Coloured code blocks in HTML
+(use-package htmlize
+  :defer t)
 
-  (use-package htmlize :ensure t)   ; optional: coloured code blocks
+;; Own packages
+(use-package org-html-clip
+  :ensure nil
+  :after org
+  :bind (:map org-mode-map ("C-c e h" . my/org-html-to-clipboard)))
 
-  (use-package org-html-clip
-    :ensure nil
-    :straight nil
-    :after org
-    :bind (:map org-mode-map ("C-c e h" . my/org-html-to-clipboard)))
+(use-package org-eer
+  :ensure nil
+  :if (equal (daemonp) "org")           ; only in the org daemon
+  :demand t                             ; must be loaded before Thunderbird opens an email
+  :custom
+  (my/eer-dir "~/.cache/eer/")
+  (my/eer-greeting-fmt "Hello %s,"))
+;; }}}
 
-  (use-package org-eer
-    :ensure nil
-    :straight nil
-    :if (equal (daemonp) "org")      ; only in your org daemon
-    :demand t                        ; must be loaded before Thunderbird opens an email
-    :custom
-    (my/eer-dir "~/.cache/eer/")
-    (my/eer-greeting-fmt "Hello %s,"))
+;;;; Moving around {{{
+(use-package org
+  :ensure nil
+  :defer t
+  :preface
+  (defun my/org-reveal (&optional hide-other-headings)
+    "Show entry and children of the current org heading.
+With HIDE-OTHER-HEADINGS, fold everything else."
+    (interactive)
+    (when (derived-mode-p 'org-mode)
+      (when hide-other-headings (org-cycle-overview))
+      (org-fold-show-entry)
+      (org-fold-show-children)
+      ;; (4): show all siblings on each level of the hierarchy
+      (org-fold-reveal '(4))
+      (recenter)))
 
-  ;; Functions used for org-protocol to refile using a floating frame
-  (defun my/close-client-frame (frame)
-    (when (frame-live-p frame)
-      (delete-frame frame)))
+  (defun my/org-reveal-keep-other (&rest _)
+    (my/org-reveal))
 
-  (use-package org-protocol
-    :straight nil
-    :ensure nil
-    :config
-
-    (defun my/floating-capture-frame ()
-      "Return a visible frame named \"floating\" on the monitor under the mouse.
-Reuses the hidden frame from an earlier capture if there is one."
-      (pcase-let* ((`(,wx ,wy ,ww ,wh) (alist-get 'workarea (my/monitor-at-pointer)))
-                   (width  (floor (* 0.75 ww)))
-                   (height (floor (* 0.5 wh)))
-                   (frame  (or (seq-find (lambda (f) (equal (frame-parameter f 'name) "floating"))
-                                         (frame-list))
-                               (make-frame '((name . "floating")
-                                             (minibuffer . t)
-                                             (visibility . nil))))))
-        (set-frame-size frame width height t)
-        (set-frame-position frame (+ wx (/ (- ww width) 2)) wy)
-        (make-frame-visible frame)
-        (select-frame-set-input-focus frame)
-        frame))
-
-    (defun my/org-protocol-capture-floating (url)
-      "Run org-protocol URL in a floating frame on the monitor under the mouse."
-      (let* ((frame (my/floating-capture-frame))
-             (close (lambda ()
-                      (when (frame-live-p frame)
-                        (make-frame-invisible frame t)))))
-        (condition-case nil
-            (cl-letf (((symbol-function #'org-switch-to-buffer-other-window)
-                       (symbol-function #'switch-to-buffer))
-                      ;; The capture handler is :kill-client and calls
-                      ;; `server-edit'; there is no client buffer here.
-                      ((symbol-function #'server-edit) #'ignore))
-              (org-protocol-check-filename-for-protocol url nil nil)
-              (if (string-prefix-p "CAPTURE-" (buffer-name))
-                  ;; Interactive template: hide the frame when the capture buffer dies.
-                  (progn (delete-other-windows)
-                         (add-hook 'kill-buffer-hook close nil t))
-                ;; :immediate-finish template: already done.
-                (funcall close)))
-          ((error quit) (funcall close)))))
-
-    (dolist (template
-             `(("url" "org-capture-url" entry
-                (file ,(concat my/notes-dir "/capture.org"))
-                "* TODO %:annotation" :immediate-finish t)
-               ("clock" "URL to clock" plain
-                (clock)
-                "- %:annotation" :immediate-finish t :prepend t)
-               ("refile" "refile entry" plain (function my/org-capture-refile-target)
-                "- %:annotation" :immediate-finish t :prepend t)
-               ("p" "org-capture-note" entry
-                (file+headline ,(concat my/notes-dir "/papers.org") "Inbox")
-                "* TODO %:description" :immediate-finish t)
-               ("n" "org-capture-note" entry
-                (file ,(concat my/notes-dir "/capture.org"))
-                "* TODO %:description" :immediate-finish t)
-               ("w" "Web site" entry
-                (file ,(concat my/notes-dir "/org_protocol_html.org"))
-                "* %a :website:\n\n%U %?\n\n%:initial")
-               ("word" "Word" entry
-                (file ,(concat my/notes-dir "/words.org"))
-                "* %:link\n%:description" :immediate-finish t)
-               ))
-
-      (add-to-list 'org-capture-templates template))
-
-    (setq org-protocol-default-template-key "q")
-    )
+  (defun my/org-reveal-hide-other (&rest _)
+    (my/org-reveal t))
 
   (defun my/org-open-all-links-in-subtree ()
     "Open all the links in the current subtree.
@@ -3318,88 +3150,153 @@ Note: this uses Org's internal variable `org-link--search-failed'."
           (while (progn (org-next-link)
                         (not org-link--search-failed))
             (org-open-at-point))))))
+  :config
+  (dolist (cmd '(org-agenda-goto
+                 org-agenda-switch-to
+                 org-clock-goto
+                 my/org-agenda-goto-smart
+                 my/org-goto-next-scheduled
+                 my/consult-org-agenda-by-priority))
+    (advice-add cmd :after #'my/org-reveal-hide-other))
+  (dolist (cmd '(org-refile
+                 consult-line
+                 consult-grep
+                 consult-ripgrep
+                 consult-org-heading
+                 consult-org-agenda))
+    (advice-add cmd :after #'my/org-reveal-keep-other)))
+;; }}}
 
-  ;; Reveal/hide  entries after going to a heading {{{
-  (defun my/org-reveal(&optional hide-other-headings)
-    "Show entry and children of the current org heading."
+;;;; Headings by priority or date {{{
+(use-package consult-org
+  :ensure nil                           ; part of consult
+  :defer t
+  :preface
+  (defun my/consult-org--headings (match scope)
+    "Collect Org heading candidates for MATCH/SCOPE.
+  Each candidate is prefixed with its day title (for grouping/search)
+  and file name (padded to a common width for alignment)."
+    (let (buffer entries)
+      (org-map-entries
+       (lambda ()
+         (unless (eq buffer (buffer-name))
+           (setq buffer (buffer-name)
+                 org-outline-path-cache nil))
+         (pcase-let ((`(_ ,level ,todo ,prio ,_hl ,tags) (org-heading-components)))
+           (let* ((heading (org-format-outline-path
+                            (org-get-outline-path 'with-self 'use-cache)
+                            (1- (frame-width)) nil (propertize "/" 'face 'org-warning)))
+                  (sched (org-get-scheduled-time (point)))
+                  (dead  (org-get-deadline-time (point)))
+                  (time (cond ((and sched dead) (if (time-less-p sched dead) sched dead))
+                              (sched sched)
+                              (dead dead))))
+             (when tags
+               (setq tags (concat " " tags))
+               (put-text-property 1 (length tags) 'face 'org-tag tags))
+             (push (list :buffer buffer
+                         :heading (concat heading tags)
+                         :time time
+                         :level level
+                         :todo todo
+                         :prio prio
+                         :marker (point-marker)
+                         :pos (point))
+                   entries))))
+       match scope)
+      (setq entries (nreverse entries))
+      (let* ((width (apply #'max 0 (mapcar (lambda (e) (length (plist-get e :buffer))) entries)))
+             (fmt (format "%%-%ds " width)))
+        (mapcar
+         (lambda (e)
+           (let* ((day (my/consult-org--day-title (plist-get e :time)))
+                  (body (concat (format fmt (plist-get e :buffer)) (plist-get e :heading)))
+                  (cand (concat day " " body (consult--tofu-encode (plist-get e :pos)))))
+             (add-text-properties
+              0 1
+              `(consult--candidate ,(plist-get e :marker)
+                                   org-marker ,(plist-get e :marker)
+                                   consult-org--heading (,(plist-get e :level) ,(plist-get e :todo) . ,(plist-get e :prio))
+                                   my/entry-time ,(plist-get e :time)
+                                   my/day-title ,day)
+              cand)
+             cand))
+         entries))))
+
+  (defun my/consult-org--day-title (time)
+    "Group title (day) for TIME, a time value or nil."
+    (if (not time)
+        "No date"
+      (let* ((today (time-to-days (current-time)))
+             (diff (- (time-to-days time) today)))
+        (cond
+         ((< diff 0) (format "Overdue (%s)" (format-time-string "%a %d %b" time)))
+         ((= diff 0) "Today")
+         ((= diff 1) "Tomorrow")
+         (t (format-time-string "%A %d %b" time))))))
+
+  (defun my/consult-org--priority-title (cand)
+    "Group title with the priority of CAND."
+    (if-let* ((priority (cddr (get-text-property 0 'consult-org--heading cand))))
+        (format "Priority %c" priority)
+      "No priority"))
+
+  (defun my/consult-org--agenda (match less-p group)
+    "Jump to an agenda heading matching MATCH.
+LESS-P sorts the candidates, and GROUP returns the group title of one."
+    (require 'consult-org)
+    (unless org-agenda-files
+      (user-error "No agenda files"))
+    (consult--read
+     (sort (consult--slow-operation "Collecting headings..."
+             (my/consult-org--headings match 'agenda))
+           less-p)
+     :prompt "Go to heading: "
+     :category 'org-heading
+     :sort nil
+     :require-match t
+     :history '(:input consult-org--history)
+     :narrow (consult-org--narrow)
+     :state (consult--jump-state)
+     :group (lambda (cand transform)
+              (if transform
+                  ;; Without the day at the start
+                  (substring cand (1+ (length (get-text-property 0 'my/day-title cand))))
+                (funcall group cand)))
+     :lookup #'consult--lookup-candidate))
+
+  (defun my/consult-org-agenda-by-priority (&optional match)
+    "Like `consult-org-agenda', but ordered and grouped by priority.
+Only show the headings matching MATCH."
     (interactive)
-    (when (derived-mode-p 'org-mode)
-      ;; Note: 'org-cycle-*' and 'org-fold-*' below are not not
-      ;; available in Emacs 28 or below.
-      (when (fboundp 'org-cycle-overview)
-        (when hide-other-headings (org-cycle-overview))
-        (org-fold-show-entry)
-        (org-fold-show-children))
-      ;; Passing '(4) (C-u): on each level of the hierarchy all siblings
-      ;; are shown.
-      (org-fold-reveal '(4))
-      (recenter)))
+    (cl-flet ((priority (cand)
+                (or (cddr (get-text-property 0 'consult-org--heading cand)) (1+ ?Z))))
+      (my/consult-org--agenda
+       match
+       (lambda (a b) (< (priority a) (priority b)))
+       #'my/consult-org--priority-title)))
 
-  (defun my/org-reveal-keep-other(&rest args)
-    (my/org-reveal))
-
-  (defun my/org-reveal-hide-other(&rest args)
-    (my/org-reveal t))
-
-  (advice-add 'org-agenda-goto :after #'my/org-reveal-hide-other)
-  (advice-add 'my/org-agenda-goto-smart :after #'my/org-reveal-hide-other)
-  (advice-add 'my/org-goto-next-scheduled :after #'my/org-reveal-hide-other)
-  (advice-add 'my/consult-org-agenda-by-priority :after #'my/org-reveal-hide-other)
-
-  (advice-add 'org-agenda-switch-to :after #'my/org-reveal-hide-other)
-
-  (advice-add 'org-clock-goto :after #'my/org-reveal-hide-other)
-
-  (advice-add 'org-refile :after #'my/org-reveal-keep-other)
-  (advice-add 'consult-line :after #'my/org-reveal-keep-other)
-  (advice-add 'consult-grep :after #'my/org-reveal-keep-other)
-  (advice-add 'consult-ripgrep :after #'my/org-reveal-keep-other)
-  (advice-add 'consult-org-heading :after #'my/org-reveal-keep-other)
-  (advice-add 'consult-org-agenda :after #'my/org-reveal-keep-other)
-  ;; }}}
-
-  (defun my/org-collapse-clocks ()
-    "Replace all CLOCK lines before today in the current entry with a
-single one that has the same total duration.  Today's clocks are kept."
+  (defun my/consult-org-agenda-by-schedule (&optional match)
+    "Like `consult-org-agenda', but ordered and grouped by date.
+The date is the earliest of SCHEDULED and DEADLINE. Only show the
+headings matching MATCH."
     (interactive)
-    (save-excursion
-      (org-back-to-heading t)
-      (let ((end (copy-marker (save-excursion (outline-next-heading) (point))))
-            (today (format-time-string "%Y-%m-%d"))
-            (total 0)
-            (start-str nil)
-            (ins nil))
-        (while (re-search-forward
-                "^[ \t]*CLOCK: \\[\\([^]]+\\)\\]--\\[[^]]+\\] +=> +\\([0-9]+\\):\\([0-9]+\\)[ \t]*$"
-                end t)
-          (let ((this-start (match-string 1)))
-            ;; Only touch clocks whose start date is before today
-            (when (string< (substring this-start 0 10) today)
-              (setq total (+ total (* 60 (string-to-number (match-string 2)))
-                             (string-to-number (match-string 3))))
-              ;; Keep the earliest start time
-              (when (or (null start-str) (string< this-start start-str))
-                (setq start-str this-start))
-              (unless ins
-                (setq ins (copy-marker (line-beginning-position))))
-              (delete-region (line-beginning-position)
-                             (min (point-max) (1+ (line-end-position)))))))
-        (when ins
-          (goto-char ins)
-          (let* ((system-time-locale "C")
-                 (start (org-time-string-to-time (concat "[" start-str "]")))
-                 (stop  (time-add start (* 60 total))))
-            (insert (format "CLOCK: [%s]--[%s] => %d:%02d\n"
-                            start-str
-                            (format-time-string "%Y-%m-%d %a %H:%M" stop)
-                            (/ total 60) (% total 60))))))))
+    (my/consult-org--agenda
+     match
+     (lambda (a b)
+       (let ((ta (get-text-property 0 'my/entry-time a))
+             (tb (get-text-property 0 'my/entry-time b)))
+         (and ta (or (null tb) (time-less-p ta tb)))))
+     (lambda (cand) (get-text-property 0 'my/day-title cand)))))
+;; }}}
 
-  ;; Able to add clock time to log retrospectively
-  (use-package org-retroclock
-    :straight (:type git :host github :repo "Jotham-LEC/org-retroclock"))
-
-  ;; {{{ Yanking links and inserting them using embark
-;;; Helpers
+;;;; Links to headings {{{
+;; Copy a link to a heading, insert one from Embark, and shorten pasted links
+;; to headings of the same file to [[*Heading]] or [[#custom-id]].
+(use-package org
+  :ensure nil
+  :defer t
+  :preface
   (defun my/org--slugify (s)
     "Turn S into a CUSTOM_ID-friendly slug."
     (let ((slug (downcase s)))
@@ -3474,7 +3371,6 @@ as a plain [[*Heading]]."
           (org-link-make-string (concat (my/org--file-target)
                                         "::*" (org-get-heading t t t t))
                                 (my/org--description)))))))
-;;; Yank commands
 
   (defun my/org--kill-link (link)
     (kill-new link)
@@ -3489,38 +3385,6 @@ as a plain [[*Heading]]."
     "Copy a link to the current heading: ID, then CUSTOM_ID (created if missing)."
     (interactive)
     (my/org--kill-link (my/org--link-string t)))
-
-;;; Embark actions
-
-  (defun my/embark-org--heading-marker (target)
-    "Return a marker for the Org heading TARGET.
-Handles `org-marker' candidates (consult-org-heading), grep candidates
-\(consult-ripgrep, \"file:line:text\"), and a heading at point."
-    (cond
-     ((get-text-property 0 'org-marker target))
-     ((string-match "\\`\\(.+?\\):\\([0-9]+\\):" target)
-      (let* ((file (expand-file-name (match-string 1 target) my/notes-directory))
-             (line (string-to-number (match-string 2 target))))
-        (with-current-buffer (find-file-noselect file)
-          (org-with-wide-buffer
-           (goto-char (point-min))
-           (forward-line (1- line))
-           (point-marker)))))
-     ((and (derived-mode-p 'org-mode) (org-at-heading-p))
-      (point-marker))
-     (t (user-error "Can't find the heading for: %s" target))))
-
-  (defun my/embark-org-insert-link (target)
-    "Insert a link to heading TARGET: ID, then CUSTOM_ID, then ::*Heading."
-    (let ((buf (current-buffer)))
-      (insert (org-with-point-at (my/embark-org--heading-marker target)
-                (my/org--link-string nil buf)))))
-
-  (defun my/embark-org-insert-custom-id-link (target)
-    "Insert a link to heading TARGET: ID, then CUSTOM_ID (created if missing)."
-    (let ((buf (current-buffer)))
-      (insert (org-with-point-at (my/embark-org--heading-marker target)
-                (my/org--link-string t buf)))))
 
   (defun my/embark-org--heading-marker (target)
     "Return a marker for the Org heading TARGET.
@@ -3539,25 +3403,24 @@ Handles `org-marker' candidates (consult-org-heading), grep candidates
      ((derived-mode-p 'org-mode) (point-marker))
      (t (user-error "No Org heading location for %s" target))))
 
-  (with-eval-after-load 'embark-org
-    (define-key embark-org-heading-map (kbd "j") #'my/embark-org-insert-link)
-    (define-key embark-org-heading-map (kbd "J") #'my/embark-org-insert-custom-id-link)
-    (keymap-set embark-org-heading-map "c" #'org-clock-in)
-    )
+  (defun my/embark-org-insert-link (target)
+    "Insert a link to heading TARGET: ID, then CUSTOM_ID, then ::*Heading."
+    (let ((buf (current-buffer)))
+      (insert (org-with-point-at (my/embark-org--heading-marker target)
+                (my/org--link-string nil buf)))))
+
+  (defun my/embark-org-insert-custom-id-link (target)
+    "Insert a link to heading TARGET: ID, then CUSTOM_ID (created if missing)."
+    (let ((buf (current-buffer)))
+      (insert (org-with-point-at (my/embark-org--heading-marker target)
+                (my/org--link-string t buf)))))
 
   (defvar-keymap my/embark-grep-heading-map
     :doc "Org heading link actions for grep candidates."
     "j" #'my/embark-org-insert-link
     "J" #'my/embark-org-insert-custom-id-link
-    "c" #'org-clock-in
-    )
+    "c" #'org-clock-in)
 
-  (with-eval-after-load 'embark-consult
-    (setf (alist-get 'consult-grep embark-keymap-alist)
-          (cons 'my/embark-grep-heading-map
-                (ensure-list (alist-get 'consult-grep embark-keymap-alist)))))
-
-  ;; If pasting a link to same file, use [*heading] [#custom-id] instead
   (defun my/org--same-file-p (type path)
     "Non-nil if a TYPE:PATH link target refers to the current file."
     (pcase type
@@ -3600,129 +3463,299 @@ with ::#custom-id they become [[#custom-id][Heading]]."
 
   (defun my/org-setup-yank-transform ()
     (add-hook 'yank-transform-functions #'my/org-localize-heading-links nil t))
+  :hook (org-mode . my/org-setup-yank-transform)
+  :init
+  (with-eval-after-load 'embark-org
+    (keymap-set embark-org-heading-map "j" #'my/embark-org-insert-link)
+    (keymap-set embark-org-heading-map "J" #'my/embark-org-insert-custom-id-link)
+    (keymap-set embark-org-heading-map "c" #'org-clock-in))
+  (with-eval-after-load 'embark-consult
+    (setf (alist-get 'consult-grep embark-keymap-alist)
+          (cons 'my/embark-grep-heading-map
+                (ensure-list (alist-get 'consult-grep embark-keymap-alist))))))
+;; }}}
 
-  (add-hook 'org-mode-hook #'my/org-setup-yank-transform)
-  ;; }}}
-  )
-
-(use-package calfw-org
-  :straight (calfw-org :type git :host github :repo "kiwanami/emacs-calfw")
-  :after (org)
-  :commands (calfw-org-open-calendar)
+;;;; Vim keys {{{
+(use-package evil-org
+  :hook ((org-mode . evil-org-mode)
+         (evil-org-mode . my/evil-org-element-objects))
   :custom
-  ;; Make calendar goto-date use org-calendar
-  (calfw-read-date-command 'calfw-org-read-date-command)
-  :config
-  (defun my/calfw-org-open-agenda-day-no-focus ()
-    "Open Org agenda for the selected calfw date without selecting its window."
+  (org-special-ctrl-a/e t)              ; skip leading stars and tags
+  (evil-org-special-o/O '(table-row))   ; o and O don't add a list item
+  (evil-org-retain-visual-state-on-shift t) ; evil's own breaks repeating with .
+  (evil-org-use-additional-insert t)
+  :preface
+  (defun my/i3-keep-focus-once ()
+    "Tell i3 not to focus the window that opens next."
+    (start-process-shell-command
+     "Update i3 focus window config" nil
+     (format "setsid nohup %si3/set_i3_focus_on_window_activation_configuration none 2"
+             (shell-quote-argument my/config-dir))))
+
+  (defun my/org-shift-return ()
+    "Use embark-act for citar links, otherwise open the link in another window."
     (interactive)
-    (let ((date (calfw-cursor-to-nearest-date)))
-      (when date
-        (save-selected-window
-          (org-agenda-list
-           nil
-           (calendar-absolute-from-gregorian date)
-           'day)))))
+    (let* ((ctx (org-element-context))
+           (type (org-element-type ctx)))
+      (if (memq type '(citation citation-reference))
+          (embark-act)
+        (let ((inhibit-message t)
+              (org-link-frame-setup
+               (cons '(file . find-file-other-window)
+                     (assq-delete-all 'file (copy-alist org-link-frame-setup)))))
+          ;; Open link without losing focus of window
+          (my/i3-keep-focus-once)
+          (org-open-at-point-global)))))
 
-  (evil-define-key 'normal calfw-org-schedule-map
-    (kbd "o") #'my/calfw-org-open-agenda-day-no-focus
-    (kbd "gr") #'calfw-refresh-calendar-buffer
+  (defun my/org-open-at-point ()
+    "Open the link at point, quietly."
+    (interactive)
+    (let ((inhibit-message t)) (org-open-at-point)))
 
-    (kbd "l") #'calfw-navi-next-day-command
-    (kbd "h") #'calfw-navi-previous-day-command
-    (kbd "k") #'calfw-navi-previous-week-command
-    (kbd "j") #'calfw-navi-next-week-command
-    (kbd "^") #'calfw-navi-goto-week-begin-command
-    (kbd "$") #'calfw-navi-goto-week-end-command
+  (defun my/org-new-item-below (&optional checkbox)
+    "Insert a new list item after the whole current item (and its children).
+With CHECKBOX non-nil, add an empty checkbox. Outside a list, insert a heading."
+    (interactive "P")
+    (let ((item (org-in-item-p)))       ; works on any line of the item
+      (if item
+          (let* ((struct (save-excursion (goto-char item) (org-list-struct)))
+                 (end    (org-list-get-item-end item struct))
+                 (ind    (org-list-get-ind item struct))
+                 (bullet (org-list-get-bullet item struct)))
+            (goto-char end)
+            (skip-chars-backward " \t\n")   ; end of item's text, past sub-items
+            (insert "\n" (make-string ind ?\s) bullet (if checkbox "[ ] " ""))
+            (org-list-repair)               ; renumber ordered lists
+            (end-of-line))
+        (if checkbox
+            (progn (end-of-line)
+                   (let ((current-prefix-arg '(16)))
+                     (call-interactively #'org-insert-todo-heading)))
+          (org-insert-heading-after-current)))
+      (evil-insert 0)))
 
-    (kbd "gd") #'calfw-navi-goto-date-command
+  (defun my/evil-org-element-objects ()
+    "Let ie and ae mean an Org element again, and not a LaTeX environment."
+    (dolist (state '(operator visual))
+      (evil-local-set-key state (kbd "ie") #'evil-org-inner-object)
+      (evil-local-set-key state (kbd "ae") #'evil-org-an-object)))
 
-    (kbd "[[") #'calfw-navi-prev-view
-    (kbd "]]") #'calfw-navi-next-view
-    (kbd ".") #'calfw-navi-goto-today-command
-    (kbd "TAB") #'calfw-navi-next-item-command
-    (kbd "C-i") #'calfw-navi-next-item-command
-    (kbd "<backtab>") #'calfw-navi-prev-item-command
-    (kbd "S-TAB") #'calfw-navi-prev-item-command
+  (defun my/org-new-checkbox-below ()
+    "Insert a new checkbox item, or a TODO heading outside a list."
+    (interactive)
+    (my/org-new-item-below t))
 
-    (kbd "D") #'calfw-change-view-day
-    (kbd "W") #'calfw-change-view-week
-    (kbd "T") #'calfw-change-view-two-weeks
-    (kbd "M") #'calfw-change-view-month
+  (defun my/org-new-above ()
+    "Insert a list item or heading above the current one."
+    (interactive)
+    (if (org-at-item-p)
+        (let ((evil-org-special-o/O '(table-row item)))
+          (evil-org-open-above 1))
+      (beginning-of-line)               ; otherwise the heading ends up below
+      (org-insert-heading)
+      (evil-insert 0)))
 
-    (kbd "q") #'bury-buffer)
-  )
+  (defun my/org-new-todo-above ()
+    "Insert a TODO heading above the current one."
+    (interactive)
+    (beginning-of-line)
+    (org-insert-todo-heading 0)
+    (evil-insert 0))
+  :init
+  (with-eval-after-load 'org-agenda
+    (require 'evil-org-agenda)
+    (evil-org-agenda-set-keys))
+  :config
+  (evil-org-set-key-theme '(textobjects insert navigation todo calendar additional))
+  (evil-define-key '(normal insert) 'evil-org-mode
+    (kbd "M-L") #'org-shiftmetaright
+    (kbd "M-H") #'org-shiftmetaleft
+    (kbd "M-K") #'org-shiftmetaup
+    (kbd "M-J") #'org-shiftmetadown
+    (kbd "C-S-l") #'org-shiftright
+    (kbd "C-S-h") #'org-shiftleft
+    (kbd "C-S-k") #'org-shiftup
+    (kbd "C-S-j") #'org-shiftdown
+    (kbd "<C-return>") #'my/org-new-above
+    (kbd "<C-S-return>") #'my/org-new-todo-above
+    (kbd "<M-return>") #'my/org-new-item-below
+    (kbd "<M-S-return>") #'my/org-new-checkbox-below)
+  (evil-define-key 'insert 'evil-org-mode
+    (kbd "C-d") #'delete-char)
+  (evil-define-key 'normal 'evil-org-mode
+    (kbd "<backtab>") #'org-fold-hide-subtree
+    (kbd "<C-tab>") #'org-shifttab
+    (kbd "zi") #'my/org-toggle-images   ; zI sets the width of an image
+    (kbd "zl") #'org-latex-preview
+    (kbd "gx") #'my/org-open-at-point
+    (kbd "<return>") #'my/org-open-at-point
+    (kbd "<S-return>") #'my/org-shift-return)
+  ;; Open file links in the same window
+  (setf (alist-get 'file org-link-frame-setup) #'find-file)
+  ;; Don't show the output of programs started for a link
+  (add-to-list 'display-buffer-alist
+               '("\\*Async Shell Command\\*" display-buffer-no-window)))
+;; }}}
 
-(defun truncate-string-with-ellipsis (string length)
-  "Truncate STRING to a maximum of LENGTH characters, appending '…' if truncated."
-  (if (> (length string) length)
-      (concat (substring string 0 (max 0 (- length 3))) "…")
-    string))
-
-(use-package citar
-  :no-require
-  :after all-the-icons
+;;;; Looks {{{
+;; Show emphasis markers and links while in insert state
+(use-package org-appear
   :custom
+  (org-appear-autolinks t)
+  (org-appear-trigger 'manual)
+  :preface
+  (defun my/org-appear-setup ()
+    (org-appear-mode 1)
+    (add-hook 'evil-insert-state-entry-hook #'org-appear-manual-start nil t)
+    (add-hook 'evil-insert-state-exit-hook #'org-appear-manual-stop nil t))
+  :hook (org-mode . my/org-appear-setup))
+
+(use-package org-superstar
+  :hook (org-mode . org-superstar-mode)
+  :custom
+  (org-superstar-prettify-item-bullets nil) ; done below
+  (org-superstar-headline-bullets-list '("●" "○" "●" "○" "●" "○" "●")))
+
+;; Show the bullets of plain lists as • and ◦, depending on their depth
+(use-package org-list
+  :ensure nil
+  :defer t
+  :custom (org-plain-list-ordered-item-terminator ?.)
+  :preface
+  (defvar my/org-item-glyphs [?• ?◦]
+    "Glyphs for plain-list bullets, cycled by nesting depth.")
+
+  (defvar my/org--item-depth 0)
+
+  (defun my/org-item-depth ()
+    "Nesting depth (0 = top level) of the list item on the current line."
+    (let* ((struct  (org-list-struct))
+           (parents (org-list-parents-alist struct))
+           (item    (line-beginning-position))
+           (depth   0))
+      (while (setq item (org-list-get-parent item struct parents))
+        (setq depth (1+ depth)))
+      depth))
+
+  (defun my/org-item-bullet-matcher (limit)
+    "Font-lock matcher for real `-'/`+' list bullets; records their depth."
+    (catch 'found
+      (while (re-search-forward "^[ \t]*\\([-+]\\)[ \t]" limit t)
+        (let ((md (match-data)))
+          (save-excursion
+            (beginning-of-line)
+            (when (org-at-item-p)
+              (setq my/org--item-depth (my/org-item-depth))
+              (set-match-data md)
+              (throw 'found t)))))
+      nil))
+
+  (defun my/org-depth-bullets-setup ()
+    (setq-local font-lock-extra-managed-props
+                (cons 'composition font-lock-extra-managed-props))
+    (font-lock-add-keywords
+     nil
+     '((my/org-item-bullet-matcher
+        (1 (progn
+             (compose-region (match-beginning 1) (match-end 1)
+                             (aref my/org-item-glyphs
+                                   (mod my/org--item-depth
+                                        (length my/org-item-glyphs))))
+             nil))))
+     'append)
+    (font-lock-flush))
+
+  (defun my/org-toggle-list-type-at-bullet ()
+    "On a list bullet, switch the list between `-' and `1.'.
+Return non-nil if handled, so org-shift commands stop there."
+    (when (org-at-item-bullet-p)
+      (org-cycle-list-bullet
+       (if (string-match-p "[0-9]" (org-list-get-bullet
+                                    (org-in-item-p)
+                                    (org-list-struct)))
+           "-" "1."))
+      t))
+  :hook ((org-mode . my/org-depth-bullets-setup)
+         ((org-shiftright org-shiftleft) . my/org-toggle-list-type-at-bullet))
+  :config
+  (when (fboundp 'set-fontset-font)      ; not in a terminal-only Emacs
+    (set-fontset-font t ?◦ "DejaVu Sans Mono")))
+;; }}}
+
+;;;; Citations {{{
+(use-package citar
+  :after org
+  :demand t
+  :custom
+  (citar-bibliography
+   (list my/bibliography))
   (citar-notes-paths (list my/papers-notes-dir))
+  (citar-library-file-extensions '("pdf")) ; only show PDF files
+  (citar-file-additional-files-separator "-")
+  (citar-file-open-functions '((t . citar-file-open-external)))
+  (citar-at-point-function 'citar-dwim) ; RET opens the PDF
+  (citar-default-action 'citar-open-files)
   (org-cite-insert-processor 'citar)
   (org-cite-follow-processor 'citar)
-  (org-cite-activate-processor 'citar)
-  (org-cite-export-processors '((t bibtex))) ;; Export citations as \cite{citation key}
-  (citar-bibliography org-cite-global-bibliography)
-  (citar-bibliography (list (concat (getenv "XDG_CONFIG_HOME") "/Zotero/better-bibtex/my_library.bib")))
-  ;; Open files using external program
-  (citar-file-open-functions (list (cons t 'citar-file-open-external)))
-  :hook
-  ((org-mode . (lambda ()
-                 (cursor-sensor-mode 1)
-                 (org-cite-csl-activate-render-all)
-                 (citar-capf-setup)
-                 ))
-   ;; Breaks org mode
-   ;; (LaTeX-mode . citar-capf-setup)
-   )
-  :config
-  (require 'subr-x)
-  (require 'my-open-elsewhere-citar)
+  (org-cite-activate-processor 'csl-activate)
+  (org-cite-export-processors '((t bibtex))) ; \cite{key}
+  :preface
+  (defun my/citar-org-setup ()
+    (cursor-sensor-mode 1)
+    (org-cite-csl-activate-render-all)
+    (citar-capf-setup))
 
-  ;; Adjust note template
-  (with-eval-after-load 'citar
-    (setf (alist-get 'note citar-templates)
-          "${title} (${author editor:%etal}, ${year issued date})"))
-
+  ;; Note files are named after the citation key, which can contain characters
+  ;; that a file name can't.
   (defun my/citar-sanitize-key (key)
     "Turn citekey KEY into a safe file basename."
     (replace-regexp-in-string "[/\\\\:]" "_" key))
 
-  ;; 1. Where new notes go
-  (defun my/citar-get-note-filename (key)
-    (citar--check-configuration 'citar-notes-paths 'citar-file-note-extensions)
-    (let* ((safe (my/citar-sanitize-key key))
-           (files (citar-file--directory-files
-                   citar-notes-paths (list safe) citar-file-note-extensions
-                   citar-file-additional-files-separator)))
-      (or (car (gethash safe files))
-          (when-let* ((dir (car citar-notes-paths))
-                      (ext (car citar-file-note-extensions)))
-            (expand-file-name (concat safe "." ext) dir)))))
-
-  ;; 2. Which entries already have notes
-  (defun my/citar-get-notes (&optional keys)
-    (citar--check-configuration 'citar-notes-paths 'citar-file-note-extensions)
+  (defun my/citar--note-files (&optional keys)
+    "Return a hash table mapping each of KEYS to its note files.
+KEYS defaults to every key in the bibliography. A note file is named after
+its key, made safe by `my/citar-sanitize-key', optionally followed by
+`citar-file-additional-files-separator' and more text."
     (let ((safe->key (make-hash-table :test #'equal))
-          (result (make-hash-table :test #'equal)))
-      (dolist (k (or keys (hash-table-keys (citar-get-entries))))
-        (puthash (my/citar-sanitize-key k) k safe->key))
-      (maphash (lambda (safe files)
-                 (puthash (gethash safe safe->key safe) files result))
-               (citar-file--directory-files
-                citar-notes-paths
-                (and keys (hash-table-keys safe->key))
-                citar-file-note-extensions
-                citar-file-additional-files-separator))
+          (result (make-hash-table :test #'equal))
+          (sep citar-file-additional-files-separator))
+      (dolist (key (or keys (hash-table-keys (citar-get-entries))))
+        (puthash (my/citar-sanitize-key key) key safe->key))
+      (dolist (dir citar-notes-paths)
+        (when (file-directory-p dir)
+          (dolist (file (directory-files dir t))
+            (when (and (member (file-name-extension file) citar-file-note-extensions)
+                       (file-regular-p file))
+              ;; The key is the whole base name, or what comes before a
+              ;; separator. Keys can contain the separator, so try each one.
+              (let* ((base (file-name-base file))
+                     (prefixes (list base))
+                     (pos 0))
+                (while (and sep (not (string-empty-p sep))
+                            (string-match sep base pos))
+                  (push (substring base 0 (match-beginning 0)) prefixes)
+                  (setq pos (max (match-end 0) (1+ pos))))
+                (when-let* ((key (seq-some (lambda (p) (gethash p safe->key)) prefixes)))
+                  (push file (gethash key result))))))))
       result))
 
-  ;; 3. Note template: fill the buffer citar already opened
+  (defun my/citar--has-note-files ()
+    "Return a predicate telling whether a citation key has note files."
+    (let ((notes (my/citar--note-files)))
+      (unless (hash-table-empty-p notes)
+        (lambda (key) (and (gethash key notes) t)))))
+
+  (defun my/citar--create-note (key entry)
+    "Open the note for KEY, creating it from ENTRY if it doesn't exist."
+    (let ((file (or (car (gethash key (my/citar--note-files (list key))))
+                    (expand-file-name
+                     (concat (my/citar-sanitize-key key) "."
+                             (car citar-file-note-extensions))
+                     (car citar-notes-paths)))))
+      (prog1 (find-file file)
+        (unless (file-exists-p file)
+          (funcall citar-note-format-function key entry)))))
+
   (defun my/citar-format-note (key entry)
     "Insert the note template for KEY and ENTRY into the current buffer."
     (ignore key)
@@ -3731,89 +3764,15 @@ with ::#custom-id they become [[#custom-id][Heading]]."
       (insert "#+title: " (or note-meta "") "\n\n")
       (when (fboundp 'evil-insert) (evil-insert 1))))
 
-  (with-eval-after-load 'citar-file
-    (advice-add 'citar-file--get-note-filename :override #'my/citar-get-note-filename)
-    (advice-add 'citar-file--get-notes :override #'my/citar-get-notes))
-
-  (setq citar-note-format-function #'my/citar-format-note)
-
-  ;; Activation processor for Org to show links as a CSL style
-  (with-eval-after-load 'oc-csl-activate
-    (defun my/org-cite-csl-activate--sensor-fun (_event prev motion)
-      "Keep rendered citations visible on hover."
-      (when (eq motion 'left)
-        (let* ((pos prev)
-               (citation (org-cite-csl-activate--get-citation pos)))
-          (pcase-let ((`(,beg . ,end)
-                       (org-cite-csl-activate--get-boundaries pos)))
-            (when (and beg end citation)
-              (org-cite-csl-activate--fontify-rendered citation beg end))))))
-
-    (advice-add 'org-cite-csl-activate--sensor-fun :override
-                #'my/org-cite-csl-activate--sensor-fun))
-  (require 'oc-csl-activate)
-  (setq org-cite-activate-processor 'csl-activate)
-  (setq org-cite-csl-activate-use-citar-cache t)
-  (setq org-cite-csl--fallback-style-file "~/.config/Zotero/styles/chicago-manual-of-style-17th-edition-edited-title.csl")
-
-  ;; Citar icons
-  (defvar citar-indicator-files-icons
-    (citar-indicator-create
-     :symbol (all-the-icons-faicon
-              "file-pdf-o"
-              :face 'all-the-icons-green
-              :v-adjust -0.05)
-     :function #'citar-has-files
-     :padding " " ; need this because the default padding is too low for these icons
-     :tag "has:files"))
-
-  (defvar citar-indicator-links-icons
-    (citar-indicator-create
-     :symbol (all-the-icons-faicon
-              "link"
-              :face 'all-the-icons-orange
-              :height 0.8
-              :v-adjust 0)
-     :function #'citar-has-links
-     :padding " "
-     :tag "has:links"))
-
-  (defvar citar-indicator-notes-icons
-    (citar-indicator-create
-     :symbol (all-the-icons-faicon
-              "sticky-note-o"
-              :face 'all-the-icons-blue
-              :height 0.95
-              :v-adjust -0.01)
-     :function #'citar-has-notes
-     :padding " "
-     :tag "has:notes"))
-
-  (defvar citar-indicator-cited-icons
-    (citar-indicator-create
-     :symbol (all-the-icons-faicon
-              "circle-o"
-              :v-adjust -0.01
-              :height 0.9
-              :face 'all-the-icons-green)
-     :function #'citar-is-cited
-     :padding " "
-     :tag "is:cited"))
-
-  (setq citar-indicators
-        (list citar-indicator-files-icons
-              citar-indicator-links-icons
-              citar-indicator-notes-icons
-              citar-indicator-cited-icons))
-
-  (defun my-citar--parse-time-seconds (s)
+  ;; List the newest references first
+  (defun my/citar--parse-time-seconds (s)
     "Return sortable seconds for timestamp string S, or 0 if missing/unparsable."
     (or (and (stringp s)
              (not (string-empty-p s))
              (ignore-errors (float-time (date-to-time s))))
         0))
 
-  (defun my-citar--make-sorter (candidates)
+  (defun my/citar--make-sorter (candidates)
     "Return a sort function ordering CANDIDATES (display -> citekey hash) newest first."
     (let ((cache (make-hash-table :test #'equal)))
       (lambda (strings)
@@ -3821,23 +3780,21 @@ with ::#custom-id they become [[#custom-id][Heading]]."
                     (with-memoization (gethash s cache)
                       (let ((key (gethash s candidates)))
                         (if key
-                            (my-citar--parse-time-seconds
+                            (my/citar--parse-time-seconds
                              (citar-get-value "timestamp" key))
                           0)))))
           ;; Stable sort: entries with equal/missing timestamps keep citar's order.
           (sort strings (lambda (a b) (> (ts a) (ts b))))))))
 
-  (defun my-citar--add-sort-metadata (args)
+  (defun my/citar--add-sort-metadata (args)
     "Inject sort functions into `citar--completion-table' metadata."
     (pcase-let* ((`(,cands ,filter . ,meta) args)
-                 (sorter (my-citar--make-sorter cands)))
+                 (sorter (my/citar--make-sorter cands)))
       `(,cands ,filter
                (display-sort-function . ,sorter)
                (cycle-sort-function . ,sorter)
                ,@meta)))
 
-  (with-eval-after-load 'citar
-    (advice-add 'citar--completion-table :filter-args #'my-citar--add-sort-metadata))
   (defvar my/citar-transclude-props
     ":level 2 :exclude-elements \"keyword property-drawer\""
     "Extra properties appended to every #+transclude: line.")
@@ -3880,451 +3837,379 @@ with ::#custom-id they become [[#custom-id][Heading]]."
       (when missing
         (message "No notes for: %s" (string-join (nreverse missing) ", ")))))
 
-  ;; Embark: act on several selected references at once
-  (with-eval-after-load 'embark
-    (add-to-list 'embark-multitarget-actions #'my/citar-transclude-notes)
-    (with-eval-after-load 'citar-embark
-      (keymap-set citar-embark-map "T" #'my/citar-transclude-notes)))
+  (defun my/citar-indicator (icon face function tag &rest props)
+    "Return a citar indicator showing ICON in FACE when FUNCTION matches, as TAG.
+PROPS, such as :height and :v-adjust, are passed to `nerd-icons-faicon'."
+    (citar-indicator-create
+     ;; The icon font has no bold version, so on the bold focused candidate
+     ;; Emacs fakes one that is too wide for its slot and gets cut off.
+     :symbol (let ((symbol (apply #'nerd-icons-faicon icon :face face props)))
+               (add-face-text-property 0 (length symbol) '(:weight normal) nil symbol)
+               symbol)
+     :function function
+     :padding " "
+     :tag tag))
 
+  ;; Citar lines up the icons with stretching spaces, which Vertico replaces
+  ;; with plain ones, so rows with more icons were wider. Here an empty slot is
+  ;; a space exactly as wide as its icon, and nothing needs to stretch.
+  (defvar my/citar--icon-widths (make-hash-table :test #'equal)
+    "Pixel width of each indicator icon, per frame font.")
 
-  )
+  (defun my/citar--icon-width (icon)
+    "Return the width of ICON in pixels in the selected frame."
+    (let ((key (list icon (frame-char-width) (frame-char-height))))
+      (or (gethash key my/citar--icon-widths)
+          (puthash key (string-pixel-width icon) my/citar--icon-widths))))
+
+  (defun my/citar-indicator-symbols (candidate)
+    "Return the indicator icons for CANDIDATE, with empty slots of the same width."
+    (mapconcat
+     (lambda (indicator)
+       (let ((icon (citar-indicator-symbol indicator)))
+         (concat (if (string-match-p (citar-indicator-tag indicator) candidate)
+                     icon
+                   (propertize " " 'display
+                               `(space :width (,(my/citar--icon-width icon)))))
+                 (citar-indicator-padding indicator))))
+     citar-indicators ""))
+  :hook (org-mode . my/citar-org-setup)
+  :config
+  (require 'my-open-elsewhere-citar)    ; own library
+  (setf (alist-get 'note citar-templates)
+        "${title} (${author editor:%etal}, ${year issued date})")
+  (setq citar-note-format-function #'my/citar-format-note
+        citar-indicators
+        (list (my/citar-indicator "nf-fa-file_pdf_o" 'nerd-icons-green #'citar-has-files "has:files"
+                                  :v-adjust -0.05)
+              (my/citar-indicator "nf-fa-link" 'nerd-icons-orange #'citar-has-links "has:links"
+                                  :height 0.8)
+              (my/citar-indicator "nf-fa-sticky_note_o" 'nerd-icons-blue #'citar-has-notes "has:notes"
+                                  :height 0.95 :v-adjust -0.01)
+              (my/citar-indicator "nf-fa-circle_o" 'nerd-icons-green #'citar-is-cited "is:cited"
+                                  :height 0.9 :v-adjust -0.01)))
+  (advice-add 'citar--make-indicator-symbols :override #'my/citar-indicator-symbols)
+  ;; Citar's own note source, with keys made safe for file names.
+  (citar-register-notes-source
+   'my/citar-files
+   (list :name "Notes"
+         :category 'file
+         :items #'my/citar--note-files
+         :hasitems #'my/citar--has-note-files
+         :open #'find-file
+         :create #'my/citar--create-note
+         :transform #'file-name-nondirectory))
+  (setq citar-notes-source 'my/citar-files)
+  (advice-add 'citar--completion-table :filter-args #'my/citar--add-sort-metadata))
+
+;; Show citations as they will look when exported
+(use-package oc-csl-activate
+  :ensure (org-cite-csl-activate :host github :repo "andras-simonyi/org-cite-csl-activate"
+                                 :main "oc-csl-activate.el")
+  :after citar
+  :demand t
+  :custom (org-cite-csl-activate-use-citar-cache t)
+  :preface
+  (defun my/org-cite-csl-activate--sensor-fun (_event prev motion)
+    "Keep rendered citations visible on hover."
+    (when (eq motion 'left)
+      (let* ((pos prev)
+             (citation (org-cite-csl-activate--get-citation pos)))
+        (pcase-let ((`(,beg . ,end)
+                     (org-cite-csl-activate--get-boundaries pos)))
+          (when (and beg end citation)
+            (org-cite-csl-activate--fontify-rendered citation beg end))))))
+  :config
+  (setq org-cite-csl--fallback-style-file
+        (expand-file-name "styles/chicago-manual-of-style-17th-edition-edited-title.csl" my/zotero-dir))
+  (advice-add 'org-cite-csl-activate--sensor-fun :override
+              #'my/org-cite-csl-activate--sensor-fun))
 
 (use-package citar-embark
   :after (citar embark)
-  :no-require
-  :custom
-  ;; Bind <enter> to opening file
-  (citar-at-point-function 'citar-dwim)
-  (citar-default-action 'citar-open-files) ;; Used by citar-dwim
-
-  (citar-library-file-extensions (list "pdf")) ;; Only show PDF files
-  (citar-file-additional-files-separator "-")
-  :config
-  (citar-embark-mode)
-
+  :demand t
+  :preface
   (defun my/focus-zotero-entry (cite-key)
+    "Show CITE-KEY in Zotero and focus its window."
     (citar-open-entry-in-zotero cite-key)
-    (start-process-shell-command "" nil (concat "i3-msg '[title=\"Zotero$\"] focus'"))
-    )
-
-  (defvar-keymap embark-citar-actions
-    :doc "Keymap for actions for tab-bar tabs (when mentioned by name)."
+    (start-process-shell-command "" nil "i3-msg '[title=\"Zotero$\"] focus'"))
+  :config
+  (citar-embark-mode 1)
+  (defvar-keymap my/embark-citar-map
+    :doc "Actions for citations."
     :parent citar-embark-map
     "z" #'my/focus-zotero-entry)
+  (add-to-list 'embark-keymap-alist '(citar-citation . my/embark-citar-map))
+  (keymap-set citar-embark-map "T" #'my/citar-transclude-notes)
+  ;; Transclude the notes of several selected references at once
+  (add-to-list 'embark-multitarget-actions #'my/citar-transclude-notes))
+;; }}}
 
-  (add-to-list 'embark-keymap-alist '(citar-citation . embark-citar-actions))
-  )
-
-;; Show emphasis markers when hovering over text
-(use-package org-appear
-  :after (org evil)
-  :custom
-  ;; toggle links
-  (org-appear-autolinks t)
-  ;; Show markers in insert mode
-  (org-appear-trigger 'manual)
-  :hook ((org-mode . org-appear-mode)
-         (evil-org-mode . (lambda ()
-                            ;; Show marks in insert mode
-                            (add-hook 'evil-insert-state-entry-hook #'org-appear-manual-start nil t)
-                            (add-hook 'evil-insert-state-exit-hook #'org-appear-manual-stop nil t))))
-  )
-
-(use-package evil-org
-  :after org
-  :custom
-  ;; Ignore leading stars or tags on headings for appending end of line of going to start of line
-  (org-special-ctrl-a/e t)
-  ;; Don't insert a new item when pressing o/O in org-mode
-  (evil-org-special-o/O '(table-row))
-  ;; Enabled, because evil has a bug with repeat command and shifting
-  (evil-org-retain-visual-state-on-shift t)
-  (evil-org-use-additional-insert t)
-  :init
-  (setf (alist-get 'file org-link-frame-setup) #'find-file) ;; Make <return> open in current window
-  (defun my/org-shift-return ()
-    "Use embark-act for citar links, otherwise open the link in another window."
-    (interactive)
-    (let* ((ctx (org-element-context))
-           (type (org-element-type ctx)))
-      (if (memq type '(citation citation-reference))
-          (embark-act)
-        (let ((inhibit-message t)
-              (org-link-frame-setup
-               (cons '(file . find-file-other-window)
-                     (assq-delete-all 'file (copy-alist org-link-frame-setup)))))
-          ;; Open link without losing focus of window
-          (update_i3_focus_window_config)
-          (org-open-at-point-global)))))
-
-  (defun my/org-new-item-below (&optional checkbox)
-    "Insert a new list item after the whole current item (and its children).
-With CHECKBOX non-nil, add an empty checkbox. Outside a list, insert a heading."
-    (interactive "P")
-    (let ((item (org-in-item-p)))       ; works on any line of the item
-      (if item
-          (let* ((struct (save-excursion (goto-char item) (org-list-struct)))
-                 (end    (org-list-get-item-end item struct))
-                 (ind    (org-list-get-ind item struct))
-                 (bullet (org-list-get-bullet item struct)))
-            (goto-char end)
-            (skip-chars-backward " \t\n")   ; end of item's text, past sub-items
-            (insert "\n" (make-string ind ?\s) bullet (if checkbox "[ ] " ""))
-            (org-list-repair)               ; renumber ordered lists
-            (end-of-line))
-        (if checkbox
-            (progn (end-of-line)
-                   (let ((current-prefix-arg '(16)))
-                     (call-interactively #'org-insert-todo-heading)))
-          (org-insert-heading-after-current)))
-      (evil-insert 0)))
-
-
-  :hook ((org-mode . evil-org-mode)
-         (evil-org-mode . (lambda ()
-                            (evil-org-set-key-theme '(textobjects insert navigation todo calendar additional))
-                            ;; Insert heading bindings
-                            (evil-define-key '(normal insert) 'evil-org-mode
-                              (kbd "M-L") 'org-shiftmetaright
-                              (kbd "M-H") 'org-shiftmetaleft
-                              (kbd "M-K") 'org-shiftmetaup
-                              (kbd "M-J") 'org-shiftmetadown
-                              (kbd "C-S-l") 'org-shiftright
-                              (kbd "C-S-h") 'org-shiftleft
-                              (kbd "C-S-k") 'org-shiftup
-                              (kbd "C-S-j") 'org-shiftdown
-
-                              ;; Move to beginning of line before insert heading, otherwise org-insert-heading will insert below
-                              ;; Insert a bullet in case point is on a bullet point
-                              (kbd "<C-return>") #'(lambda () (interactive)
-                                                     (cond ((org-at-item-p)
-                                                            (let ((evil-org-special-o/O '(table-row item))) (evil-org-open-above 1)) t)
-                                                           ((progn (beginning-of-line) (org-insert-heading) (evil-insert 0)))))
-                              (kbd "<C-S-return>") #'(lambda () (interactive) (beginning-of-line) (org-insert-todo-heading 0) (evil-insert 0))
-                              (kbd "<M-return>")   #'my/org-new-item-below
-                              (kbd "<M-S-return>") (lambda () (interactive) (my/org-new-item-below t))
-                              )
-                            ;; readline keybinding
-                            (evil-define-key 'insert 'evil-org-mode
-                              (kbd "C-d") 'delete-char
-                              )
-                            (evil-define-key 'normal 'evil-org-mode
-                              (kbd "zi")  #'org-toggle-inline-images
-                              ;; <bactab> is <S-TAB>
-                              (kbd "<backtab>") 'org-fold-hide-subtree
-                              (kbd "<C-tab>") 'org-shifttab
-                              (kbd "zl")  #'org-latex-preview
-                              ;; Open files at cursor
-                              (kbd "gx") #'(lambda () (interactive) (let ((inhibit-message t)) (org-open-at-point)))
-                              (kbd "<return>") #'(lambda () (interactive) (let ((inhibit-message t)) (org-open-at-point)))
-                              (kbd "<S-return>") #'my/org-shift-return))))
-  :config
-  (require 'evil-org-agenda)
-  (evil-org-agenda-set-keys)
-
-  ;; Don't display a buffer when finishing async-shell-command
-  (setq display-buffer-alist '(("\\*Async Shell Command\\*" . (display-buffer-no-window))))
-  (defun update_i3_focus_window_config ()
-    "Changes i3 focus_window_configuration"
-    (setq path_to_script (concat (getenv "XDG_CONFIG_HOME") "/i3/set_i3_focus_on_window_activation_configuration"))
-    (start-process-shell-command "Update i3 focus window config" nil (concat "setsid nohup "  path_to_script " none 2")))
-  (setq org-agenda-files (concat my/notes-dir "/agenda_files"))
-  )
-
-(use-package org-superstar
-  :after org
-  :hook (org-mode . org-superstar-mode)
-  :custom
-  (org-superstar-prettify-item-bullets nil)   ; we handle items ourselves
-  (org-plain-list-ordered-item-terminator ?.)
-  (org-superstar-headline-bullets-list '("●" "○" "●" "○" "●" "○" "●"))
-  :config
-  (set-fontset-font t ?◦ "DejaVu Sans Mono")
-
-  (defun my/org-toggle-list-type-at-bullet ()
-    "On a list bullet, switch the list between `-' and `1.'.
-Return non-nil if handled, so org-shift commands stop there."
-    (when (org-at-item-bullet-p)
-      (org-cycle-list-bullet
-       (if (string-match-p "[0-9]" (org-list-get-bullet
-                                    (org-in-item-p)
-                                    (org-list-struct)))
-           "-" "1."))
-      t))
-  (add-hook 'org-shiftright-hook #'my/org-toggle-list-type-at-bullet)
-  (add-hook 'org-shiftleft-hook  #'my/org-toggle-list-type-at-bullet)
-  )
-(defvar my/org-item-glyphs [?• ?◦]
-  "Glyphs for plain-list bullets, cycled by nesting depth.")
-
-(defvar my/org--item-depth 0)
-
-(defun my/org-item-depth ()
-  "Nesting depth (0 = top level) of the list item on the current line."
-  (let* ((struct  (org-list-struct))
-         (parents (org-list-parents-alist struct))
-         (item    (line-beginning-position))
-         (depth   0))
-    (while (setq item (org-list-get-parent item struct parents))
-      (setq depth (1+ depth)))
-    depth))
-
-(defun my/org-item-bullet-matcher (limit)
-  "Font-lock matcher for real `-'/`+' list bullets; records their depth."
-  (catch 'found
-    (while (re-search-forward "^[ \t]*\\([-+]\\)[ \t]" limit t)
-      (let ((md (match-data)))
-        (save-excursion
-          (beginning-of-line)
-          (when (org-at-item-p)
-            (setq my/org--item-depth (my/org-item-depth))
-            (set-match-data md)
-            (throw 'found t)))))
-    nil))
-
-(defun my/org-depth-bullets-setup ()
-  (setq-local font-lock-extra-managed-props
-              (cons 'composition font-lock-extra-managed-props))
-  (font-lock-add-keywords
-   nil
-   '((my/org-item-bullet-matcher
-      (1 (progn
-           (compose-region (match-beginning 1) (match-end 1)
-                           (aref my/org-item-glyphs
-                                 (mod my/org--item-depth
-                                      (length my/org-item-glyphs))))
-           nil))))
-   'append)
-  (font-lock-flush))
-
-(add-hook 'org-mode-hook #'my/org-depth-bullets-setup)
-
-;; Exists only for org-roam-ui
+;;;; Graph {{{
+;; org-roam is only here for org-roam-ui. It is loaded, and its index brought up
+;; to date, when the graph is first opened with `org-roam-ui-mode'.
 (use-package org-roam
-  :ensure t
-  :after org
-  :custom
-  (org-roam-directory my/notes-dir)
-  :config
-  (org-roam-db-autosync-mode))       ; keeps the index current on save
-
-(use-package websocket
-  :after org-roam)
-(use-package simple-httpd
-  :after org-roam)
-
-;; Allows org-roam-ui to show titles
-(use-package org-roam-bibtex
-  :after org-roam
-  :config
-  (setq bibtex-completion-bibliography
-        (list (concat (getenv "XDG_CONFIG_HOME") "/Zotero/better-bibtex/my_library.bib")))
-  )
-
+  :defer t
+  :custom (org-roam-directory my/notes-dir)
+  :config (org-roam-db-autosync-mode 1))
 
 (use-package org-roam-ui
-  :after org-roam
+  :defer t
   :custom
   (org-roam-ui-sync-theme t)
   (org-roam-ui-follow t)
   (org-roam-ui-update-on-save t)
   (org-roam-ui-open-on-start t)
-  (org-roam-ui-ref-title-template "%^{title} (%^{author-abbrev}, %^{year})")
+  (org-roam-ui-ref-title-template "%^{title} (%^{author-abbrev}, %^{year})"))
+
+;; Titles of papers in the graph
+(use-package org-roam-bibtex
+  :after org-roam
+  :custom
+  (bibtex-completion-bibliography
+   (list my/bibliography)))
+;; }}}
+
+;;;; Calendar and notifications {{{
+(use-package calfw-org
+  :commands calfw-org-open-calendar
+  :custom (calfw-read-date-command 'calfw-org-read-date-command)
+  :preface
+  (defun my/calfw-org-open-agenda-day-no-focus ()
+    "Open Org agenda for the selected calfw date without selecting its window."
+    (interactive)
+    (let ((date (calfw-cursor-to-nearest-date)))
+      (when date
+        (save-selected-window
+          (org-agenda-list
+           nil
+           (calendar-absolute-from-gregorian date)
+           'day)))))
+  :config
+  (evil-define-key 'normal calfw-org-schedule-map
+    (kbd "o") #'my/calfw-org-open-agenda-day-no-focus
+    (kbd "gr") #'calfw-refresh-calendar-buffer
+
+    (kbd "l") #'calfw-navi-next-day-command
+    (kbd "h") #'calfw-navi-previous-day-command
+    (kbd "k") #'calfw-navi-previous-week-command
+    (kbd "j") #'calfw-navi-next-week-command
+    (kbd "^") #'calfw-navi-goto-week-begin-command
+    (kbd "$") #'calfw-navi-goto-week-end-command
+
+    (kbd "gd") #'calfw-navi-goto-date-command
+
+    (kbd "[[") #'calfw-navi-prev-view
+    (kbd "]]") #'calfw-navi-next-view
+    (kbd ".") #'calfw-navi-goto-today-command
+    (kbd "TAB") #'calfw-navi-next-item-command
+    (kbd "C-i") #'calfw-navi-next-item-command
+    (kbd "<backtab>") #'calfw-navi-prev-item-command
+    (kbd "S-TAB") #'calfw-navi-prev-item-command
+
+    (kbd "D") #'calfw-change-view-day
+    (kbd "W") #'calfw-change-view-week
+    (kbd "T") #'calfw-change-view-two-weeks
+    (kbd "M") #'calfw-change-view-month
+
+    (kbd "q") #'bury-buffer)
   )
 
-;; ORG NOTIFICATION
+;; Desktop notifications for appointments in the agenda
 (use-package appt
-  :straight nil
-  :after org
   :ensure nil
-  :config
-  (appt-activate 1)
+  :after org
+  :demand t
+  :custom
+  (appt-message-warning-time 10)        ; first warning, in minutes before
+  (appt-display-interval 5)             ; and then every 5 minutes
+  (appt-display-mode-line nil)
+  (appt-display-format 'window)         ; use the function below
+  (appt-disp-window-function #'my/appt-display)
+  :preface
+  (defun my/appt-notify (title msg)
+    "Show a notification that goes to the next scheduled task when clicked."
+    (start-process-shell-command
+     "appt" nil
+     (format "[[ $(dunstify %s %s --appname emacs_org --action='action,label') == 'action' ]] && source $HOME/.bashrc.d/functions.bash && goto_window '^emacs_org$' && emacsclient -e '(my/org-goto-next-scheduled)'"
+             (shell-quote-argument title) (shell-quote-argument msg))))
 
-  (setq appt-time-msg-list nil                           ;; clear existing appt list
-        appt-message-warning-time '10                    ;; send first warning before appointment
-        appt-display-interval '5                         ;; warn every every X minutes from t - appt-message-warning-time
-        appt-display-mode-line nil                       ;; don't show in the modeline
-        appt-display-format 'window)                     ;; pass warnings to the designated window function
-  (setq appt-disp-window-function (function toast-appt-display))
-
-  ;; Set up the call to the notifier
-  (defun toast-appt-send-notification (title msg)
-    (start-process-shell-command "" nil (concat "[[ $(dunstify '" title "' '" msg "' --appname emacs_org --action='action,label') == 'action' ]] && source $HOME/.bashrc.d/functions.bash && goto_window '^emacs_org$'  && emacsclient -e '(my/org-goto-next-scheduled)'")))
-
-  ;; Designate the window function for my/appt-send-notification
-  (defun toast-appt-display (min-to-app new-time msg)
-    (toast-appt-send-notification
-     (format "%s minutes" min-to-app)    ;; passed to -t in toast call
-     (format "%s" msg))                                 ;; passed to -m in toast call
+  (defun my/appt-display (minutes _time msg)
+    "Notify of MSG, due in MINUTES. Both are lists if there are several."
+    (cl-mapc (lambda (min text)
+               (my/appt-notify (format "%s minutes" min) (substring-no-properties text)))
+             (ensure-list minutes) (ensure-list msg))
     (message nil))
 
-  (defun org-agenda-to-appt-clear-message ()
-    (interactive) (let ((inhibit-message t)) (setq appt-time-msg-list nil) (org-agenda-to-appt)))
-
-  ;; Generate the appt list from org agenda files on emacs launch and every 15 minutes
-  (run-at-time nil 900 'org-agenda-to-appt-clear-message))
+  (defun my/appt-update ()
+    "Read the appointments from the agenda files again."
+    (let ((inhibit-message t))
+      (setq appt-time-msg-list nil)
+      (org-agenda-to-appt)))
+  :config
+  (appt-activate 1)
+  (run-at-time nil (* 15 60) #'my/appt-update))
 ;; }}}
-;; Navigation {{{
-(use-package vertico
-  :init (vertico-mode)
+
+;;;; Transclusion and context notes {{{
+;; Insert text content using links
+(use-package org-transclusion
+  :after org
+  :commands (org-transclusion-add org-transclusion-add-all org-transclusion-remove
+             org-transclusion-remove-all)
+  :custom (org-transclusion-exclude-elements '(property-drawer planning))
+  :preface
+  (defun my/maybe-enable-org-transclusion ()
+    "Enable transclusion only in files that have #+transclude:."
+    (when (save-excursion
+            (goto-char (point-min))
+            (re-search-forward "^#\\+transclude:" nil t))
+      (org-transclusion-mode 1)))
+
+  (defvar-local my/org-transclusion--return nil
+    "Marker in the synthesis buffer to refresh after editing the source.")
+
+  (defun my/org-transclusion--refresh ()
+    (when-let* ((m my/org-transclusion--return)
+                (buf (marker-buffer m)))
+      (with-current-buffer buf
+        (save-excursion
+          (goto-char m)
+          (when (get-char-property (point) 'org-transclusion-type)
+            (org-transclusion-refresh))))))
+
+  (defun my/org-transclusion-edit-source ()
+    "Edit the whole source of the transclusion at point.
+Opens the source region in a narrowed indirect buffer; the
+transclusion is refreshed on save or when the buffer is closed."
+    (interactive)
+    (let* ((src-ov (or (get-text-property (point) 'org-transclusion-pair)
+                       (user-error "Not in a transclusion")))
+           (src-buf (overlay-buffer src-ov))
+           (beg (overlay-start src-ov))
+           (end (overlay-end src-ov))
+           (ret (point-marker))
+           (edit-buf (make-indirect-buffer
+                      src-buf
+                      (generate-new-buffer-name
+                       (format "*edit %s*" (buffer-name src-buf)))
+                      t)))
+      (with-current-buffer edit-buf
+        (narrow-to-region beg end)
+        (goto-char beg)
+        (setq my/org-transclusion--return ret)
+        (add-hook 'after-save-hook #'my/org-transclusion--refresh nil t)
+        (add-hook 'kill-buffer-hook #'my/org-transclusion--refresh nil t)
+        (local-set-key (kbd "C-c C-c") #'my/org-transclusion-edit-finish))
+      (pop-to-buffer edit-buf)))
+
+  (defun my/org-transclusion-edit-finish ()
+    "Save the source and close the edit buffer."
+    (interactive)
+    (save-buffer)
+    (kill-buffer-and-window))
+
+  ;; `org-transclusion-mode' adds line-prefix and wrap-prefix, which
+  ;; org-indent draws indentation with, to `yank-excluded-properties'. Yanked
+  ;; text then loses its indentation until the next edit. Take them out again;
+  ;; transclusion's own properties stay excluded.
+  (defun my/org-transclusion-keep-indent-props ()
+    "Keep the indentation of yanked text while `org-transclusion-mode' is on."
+    (when (and org-transclusion-mode (listp yank-excluded-properties))
+      (setq-local yank-excluded-properties
+                  (seq-difference yank-excluded-properties
+                                  '(line-prefix wrap-prefix)))))
+  :hook ((org-mode . my/maybe-enable-org-transclusion)
+         (org-transclusion-mode . my/org-transclusion-keep-indent-props))
+  :config
+  ;; Support org-indent-mode
+  (add-to-list 'org-transclusion-extensions 'org-transclusion-indent-mode)
+  (require 'org-transclusion-indent-mode)
+  (org-transclusion-indent-mode 1)
+  (keymap-set org-transclusion-map "E" #'my/org-transclusion-edit-source))
+
+;; Local package
+(use-package context-notes
+  :ensure nil
+  :commands (context-notes-request      ; called by the toggle script
+             context-notes-cancel
+             context-notes-here
+             context-notes-tag-last)
   :custom
-  (vertico-resize nil)
-  (vertico-count 14)
-  (vertico-cycle t)
-  (completion-in-region-function
-   (lambda (&rest args)
-     (apply (if vertico-mode
-                #'consult-completion-in-region
-              #'completion--in-region)
-            args)))
-  :bind (:map vertico-map
-              ("M-C-j" . vertico-quick-jump))
-  :config
-  (add-hook 'minibuffer-setup-hook #'vertico-repeat-save))
-
-(use-package counsel)
-(use-package consult
-  :config
-  (global-set-key [remap repeat-complex-command] #'consult-complex-command)
-  )
-(use-package embark-consult)
-
-(use-package embark
-  :bind (("C-." . embark-act)
-         ("C-SPC". embark-select))
-  :config
-
-  (evil-define-key 'normal 'global (kbd "C-.") 'embark-act)
-
-  ;; Use helpful package
-  (defvar-keymap embark-command-actions
-    :doc "Actions for helpful command"
-    :parent embark-general-map
-    "h" #'helpful-command)
-  (add-to-list 'embark-keymap-alist '(command . embark-command-actions))
-  )
-
-;; Improves Vertico's completion
-(use-package orderless
-  :custom
-  (completion-styles '(orderless substring basic))
-  (completion-category-defaults nil)
-  (completion-category-overrides '((file (styles . (partial-completion)))))
-  )
-
-;; Enable richer annotations using the Marginalia package
-(use-package marginalia
-  :after vertico
-  :init (marginalia-mode)
-  :config
-  (add-to-list 'marginalia-annotators '(marginalia-annotators-heavy marginalia-annotators-light nil)))
+  (context-notes-rules
+   '(("vd" ("data_format_tools.org" "Multi-format" "View" "Bindings"))
+     ("file:COMMIT_EDITMSG" ("git.org" "Guidelines"))
+     ("dir:references" ("reading.org" "In papers"))
+     ("jupyter-notebook" ("jupyter_notebook.org")))))
 ;; }}}
-;; consult-org order by priority {{{
-(defun my/consult-org--priority (cand)
-  "Return the priority character of CAND (e.g. ?A), or nil if unset."
-  (cddr (get-text-property 0 'consult-org--heading cand)))
-
-(defun my/consult-org--priority-title (prio)
-  "Group title for priority char PRIO, or \"No priority\" if nil."
-  (if prio (format "Priority %c" prio) "No priority"))
-
-(defun my/consult-org-agenda-by-priority (&optional match)
-  "Like `consult-org-agenda' but ordered and grouped by priority."
-  (interactive)
-  (require 'consult-org)
-  (unless org-agenda-files
-    (user-error "No agenda files"))
-  (let* ((cands (consult--slow-operation "Collecting headings..."
-                  (my/consult-org--headings match 'agenda)))
-         (sorted (sort cands
-                       (lambda (a b)
-                         (let ((pa (or (my/consult-org--priority a) (1+ ?Z)))
-                               (pb (or (my/consult-org--priority b) (1+ ?Z))))
-                           (< pa pb))))))
-    (consult--read
-     sorted
-     :prompt "Go to heading: "
-     :category 'org-heading
-     :sort nil
-     :require-match t
-     :history '(:input consult-org--history)
-     :narrow (consult-org--narrow)
-     :state (consult--jump-state)
-     :group (lambda (cand transform)
-              (let ((day (get-text-property 0 'my/day-title cand)))
-                (if transform
-                    (substring cand (1+ (length day)))
-                  (my/consult-org--priority-title (my/consult-org--priority cand)))))
-     :lookup #'consult--lookup-candidate)))
 ;; }}}
-;; Vim leader / which-key {{{
-;; Remap universal argument
-(global-set-key (kbd "M-u") 'universal-argument)
-(define-key universal-argument-map (kbd "M-u") 'universal-argument-more)
 
+;;; Menus {{{
 (use-package which-key
-  :init
+  :ensure nil
   :custom
   (which-key-idle-delay 1)
   (which-key-max-display-columns 3)
-  :config (which-key-mode))
+  :config (which-key-mode 1))
 
+;; M-u is the prefix argument, because C-u scrolls
+(use-package emacs
+  :ensure nil
+  :bind (("M-u" . universal-argument)
+         :map universal-argument-map
+         ("M-u" . universal-argument-more)))
+
+;;;; Keys that open them {{{
+;; SPC is the main menu and , the one for Org. In insert state: M-SPC and M-,
 (use-package general
-  :after (evil evil-collection hydra)
+  :preface
+  (defun my/local-leader-org ()
+    (general-define-key :states '(normal visual motion) :keymaps 'local
+                        "," #'org-hydra/body)
+    (general-define-key :states 'insert :keymaps 'local
+                        "M-," #'org-hydra/body))
+
+  (defun my/local-leader-agenda ()
+    (general-define-key :states '(normal visual motion) :keymaps 'local
+                        "," #'agenda-hydra/body))
+  :hook ((org-mode . my/local-leader-org)
+         (org-agenda-mode . my/local-leader-agenda))
+  :demand t
   :config
-  (general-evil-setup t)
+  ;; Override the keys of all modes
+  (general-override-mode 1)
+  (general-define-key :states '(normal visual motion) :keymaps 'override
+                      "SPC" #'main-hydra/body)
+  (general-define-key :states 'insert :keymaps 'global
+                      "M-SPC" #'main-hydra/body)
+  (general-define-key :states 'normal :keymaps 'override
+                      "C-h" #'evil-window-left
+                      "C-j" #'evil-window-down
+                      "C-k" #'evil-window-up
+                      "C-l" #'evil-window-right)
+  (general-define-key :states 'normal
+                      "g:" #'goto-last-change))
+;; }}}
 
-  (general-define-key
-   :states 'normal
-   "\C-u" 'evil-scroll-up
-   "g:" 'goto-last-change
-   )
+;;;; Commands used in them {{{
+(defun my/reload-init ()
+  "Load this file again, and apply the configuration of all packages."
+  (interactive)
+  (load user-init-file)
+  (elpaca-process-queues))
 
-  (general-override-mode)
+(defun my/save-quietly ()
+  "Save this buffer without a message."
+  (interactive)
+  (let ((inhibit-message t)) (save-buffer)))
 
-  (general-def 'normal 'override
-    "C-h" 'evil-window-left
-    "C-j" 'evil-window-down
-    "C-k" 'evil-window-up
-    "C-l" 'evil-window-right
-    )
-
-  (setq my/leader-key "SPC")
-  (setq my/leader-key-insert (concat "M-" my/leader-key))
-  (setq my/local-leader-key ",")
-  (setq my/local-leader-key-insert (concat "M-" my/local-leader-key))
-
-  (general-define-key
-   :states '(normal visual motion)
-   :keymaps 'override
-   my/leader-key 'main-hydra/body)
-
-  (general-define-key
-   :states 'insert
-   :keymaps 'global
-   my/leader-key-insert 'main-hydra/body)
-
-  (add-hook 'org-mode-hook
-            #'(lambda ()
-                (general-define-key
-                 :states '(normal visual motion)
-                 :keymaps 'local
-                 my/local-leader-key 'org-hydra/body)
-                (general-define-key
-                 :states 'insert
-                 :keymaps 'local
-                 my/local-leader-key-insert 'org-hydra/body))
-            )
-
-  (add-hook 'org-agenda-mode-hook
-            #'(lambda ()
-                (general-define-key
-                 :states '(normal visual motion)
-                 :keymaps 'local
-                 my/local-leader-key 'agenda-hydra/body))
-            )
-  )
-
+(defun my/save-and-close ()
+  "Save this buffer and close the window, or Emacs if it is the last one."
+  (interactive)
+  (my/save-quietly)
+  (if (one-window-p)
+      (save-buffers-kill-emacs)
+    (delete-window)))
 
 (defun my/active-minor-modes ()
   "Return a list of active minor-mode symbols."
@@ -4345,175 +4230,7 @@ selection of all minor-modes, active or not."
         (helpful-function symbol)
       (helpful-variable symbol))))
 
-;; Keep links stored after insertion
-(setq org-link-keep-stored-after-insertion t)
-
-;; Get property value for a buffer
-;; https://emacs.stackexchange.com/questions/21713/how-to-get-property-values-from-org-file-headers
-(defun org-global-prop-value (key buffer)
-  "Get global org property KEY of current buffer."
-  (org-element-property :value (car (org-global-props key buffer))))
-
-(defun org-global-props (&optional property buffer)
-  "Get the plists of global org properties of current buffer."
-  (unless property (setq property "PROPERTY"))
-  (with-current-buffer (or buffer (current-buffer))
-    (org-element-map (org-element-parse-buffer) 'keyword (lambda (el) (when (string-match property (org-element-property :key el)) el)))))
-
-(defun get-file-paths-for-open-buffers ()
-  "Return a list of file paths for all open file buffers."
-  (interactive)
-  (let ((file-paths '()))
-    (dolist (buffer (buffer-list))
-      (with-current-buffer buffer
-        (when (and (buffer-file-name) (file-readable-p (buffer-file-name)))
-          (push (buffer-file-name) file-paths))))
-    file-paths))
-
-(defun my/org-columns-buffer ()
-  (interactive)
-  (let ((current-prefix-arg 4)) (call-interactively 'org-columns))
-  )
-
-;; my/consult-org-agenda-by-schedule
-;; Group and sort consult agenda using day
-(defun my/consult-org--headings (match scope)
-  "Collect Org heading candidates for MATCH/SCOPE.
-Each candidate is prefixed with its day title (for grouping/search)
-and file name (padded to a common width for alignment)."
-  (let (buffer entries)
-    (org-map-entries
-     (lambda ()
-       (unless (eq buffer (buffer-name))
-         (setq buffer (buffer-name)
-               org-outline-path-cache nil))
-       (pcase-let ((`(_ ,level ,todo ,prio ,_hl ,tags) (org-heading-components)))
-         (let* ((heading (org-format-outline-path
-                          (org-get-outline-path 'with-self 'use-cache)
-                          (1- (frame-width)) nil (propertize "/" 'face 'org-warning)))
-                (sched (org-get-scheduled-time (point)))
-                (dead  (org-get-deadline-time (point)))
-                (time (cond ((and sched dead) (if (time-less-p sched dead) sched dead))
-                            (sched sched)
-                            (dead dead))))
-           (when tags
-             (setq tags (concat " " tags))
-             (put-text-property 1 (length tags) 'face 'org-tag tags))
-           (push (list :buffer buffer
-                       :heading (concat heading tags)
-                       :time time
-                       :level level
-                       :todo todo
-                       :prio prio
-                       :marker (point-marker)
-                       :pos (point))
-                 entries))))
-     match scope)
-    (setq entries (nreverse entries))
-    (let* ((width (apply #'max 0 (mapcar (lambda (e) (length (plist-get e :buffer))) entries)))
-           (fmt (format "%%-%ds " width)))
-      (mapcar
-       (lambda (e)
-         (let* ((day (my/consult-org--day-title (plist-get e :time)))
-                (body (concat (format fmt (plist-get e :buffer)) (plist-get e :heading)))
-                (cand (concat day " " body (consult--tofu-encode (plist-get e :pos)))))
-           (add-text-properties
-            0 1
-            `(consult--candidate ,(plist-get e :marker)
-                                 org-marker ,(plist-get e :marker)
-                                 consult-org--heading (,(plist-get e :level) ,(plist-get e :todo) . ,(plist-get e :prio))
-                                 my/entry-time ,(plist-get e :time)
-                                 my/day-title ,day)
-            cand)
-           cand))
-       entries))))
-
-(defun my/consult-org--day-title (time)
-  "Group title (day) for TIME, a time value or nil."
-  (if (not time)
-      "No date"
-    (let* ((today (time-to-days (current-time)))
-           (diff (- (time-to-days time) today)))
-      (cond
-       ((< diff 0) (format "Overdue (%s)" (format-time-string "%a %d %b" time)))
-       ((= diff 0) "Today")
-       ((= diff 1) "Tomorrow")
-       (t (format-time-string "%A %d %b" time))))))
-
-(defun my/consult-org-agenda-by-schedule (&optional match)
-  "Like `consult-org-agenda' but ordered and grouped by SCHEDULED/DEADLINE date,
-with the file name kept at the start of each candidate."
-  (interactive)
-  (require 'consult-org)
-  (unless org-agenda-files
-    (user-error "No agenda files"))
-  (let* ((cands (consult--slow-operation "Collecting headings..."
-                  (my/consult-org--headings match 'agenda)))
-         (sorted (sort cands
-                       (lambda (a b)
-                         (let ((ta (get-text-property 0 'my/entry-time a))
-                               (tb (get-text-property 0 'my/entry-time b)))
-                           (cond ((and ta tb) (time-less-p ta tb))
-                                 (ta t)
-                                 (t nil)))))))
-    (consult--read
-     sorted
-     :prompt "Go to heading: "
-     :category 'consult-org-heading
-     :sort nil
-     :require-match t
-     :history '(:input consult-org--history)
-     :narrow (consult-org--narrow)
-     :state (consult--jump-state)
-     :group (lambda (cand transform)
-              (let ((day (get-text-property 0 'my/day-title cand)))
-                (if transform
-                    (substring cand (1+ (length day)))
-                  day)))
-     :lookup #'consult--lookup-candidate)))
-
-(defun my/org-toggle-checkbox-item ()
-  "Add or remove a checkbox on the item at point (like C-u C-c C-c).
-With an active region, apply to every item in the region."
-  (interactive)
-  (org-toggle-checkbox '(4)))
-
-(defun my/org-toggle-checkbox-list ()
-  "Add or remove radio checkboxes on the whole list (like C-u C-c C-x C-r)."
-  (interactive)
-  (org-toggle-radio-button '(4)))
-
-(use-package hydra)
-(defun org-capture-full-screen ()
-  (interactive)
-  (org-capture nil "d")
-  (delete-other-windows)
-  )
-
-(defhydra main-hydra (:exit t :idle 1)
-  (" '" vertico-repeat "resume last search" :column " general")
-  (" H" help-hydra/body "help")
-  (" x" my/scratch-buffer-other "scratch")
-  (" h" evil-ex-nohighlight "highlight")
-  (" o" indirect-open-hydra/body "indirect open")
-  (" f" find-hydra/body "find")
-  (" e" toggle-plugins/body "toggle plugins")
-  (" g" git-hydra/body "git")
-  ;; Exit Emacs (1 window) or window (>1 window)
-  (" q" (lambda () (interactive) (let ((inhibit-message t)) (save-buffer)
-                                      (if (eq (length (window-list)) 1) (save-buffers-kill-emacs) (delete-window))
-                                      )) "Save and delete buffer")
-  (" Q" evil-quit-all "Exit Emacs")
-  (" w" (lambda () (interactive) (let ((inhibit-message t)) (save-buffer))) "Save buffer")
-  ("ss" (lambda () (interactive) (load-file (concat user-emacs-directory "/init.el"))) "source rc")
-  )
-
-(defhydra toggle-plugins (:exit t :idle 1)
-  (" u" undo-tree-visualize "undo tree")
-  (" s" (lambda () (interactive) (split-window-below) (find-file (concat user-emacs-directory "/init.el"))) "edit rc")
-  )
-
-(defun clone-indirect-buffer-new-frame ()
+(defun my/clone-indirect-buffer-new-frame ()
   "Open an indirect clone of the current buffer in a new frame that displays only that buffer."
   (interactive)
   (let* ((orig (current-buffer))
@@ -4527,49 +4244,109 @@ With an active region, apply to every item in the region."
       (delete-other-windows)
       (select-frame-set-input-focus frame))))
 
-(defhydra indirect-open-hydra (:exit t :idle 1)
-  (" b" (clone-indirect-buffer nil t) "open in new buffer")
-  (" f" (clone-indirect-buffer-new-frame) "open in new frame")
-  )
-
-(defun org-tree-to-indirect-buffer-new-frame (&optional arg)
+(defun my/org-tree-to-indirect-buffer-new-frame (&optional arg)
   "Open subtree in a new frame as an indirect buffer (always a new frame)."
   (interactive "P")
   (let ((org-indirect-buffer-display 'new-frame))
     (org-tree-to-indirect-buffer arg)))
 
+(defun my/org-columns-buffer ()
+  (interactive)
+  (let ((current-prefix-arg 4)) (call-interactively 'org-columns)))
+
+(defun my/org-toggle-checkbox-item ()
+  "Add or remove a checkbox on the item at point (like C-u C-c C-c).
+With an active region, apply to every item in the region."
+  (interactive)
+  (org-toggle-checkbox '(4)))
+
+(defun my/org-toggle-checkbox-list ()
+  "Add or remove radio checkboxes on the whole list (like C-u C-c C-x C-r)."
+  (interactive)
+  (org-toggle-radio-button '(4)))
+
+(defun my/org-images-shown-p ()
+  "Return non-nil if the buffer shows any link previews."
+  (seq-some #'overlay-buffer org-link-preview-overlays))
+
+(defun my/org-toggle-images ()
+  "Toggle image previews in the whole buffer.
+Replaces `org-toggle-inline-images', which Org is going to remove."
+  (interactive nil org-mode)
+  (if (my/org-images-shown-p)
+      (org-link-preview-clear)
+    (org-link-preview-region t)))
+
+(defun my/org-toggle-previews ()
+  "Toggle link previews and the rendering of tables."
+  (interactive nil org-mode)
+  (call-interactively #'org-link-beautify-mode)
+  (call-interactively #'org-table-widget-mode)
+  (if org-link-beautify-mode
+      (org-link-preview-region t)
+    (org-link-preview-clear)))
+
+(defun my/open-org-files ()
+  "Return a list of files from open buffers that are in org-mode with an active element cache."
+  (seq-filter
+   (lambda (file)
+     (with-current-buffer (find-buffer-visiting file)
+       (and (derived-mode-p 'org-mode)
+            org-element-use-cache)))
+   (delq nil (mapcar #'buffer-file-name (buffer-list)))))
+;; }}}
+
+;;;; General {{{
+(defhydra main-hydra (:exit t :idle 1)
+  (" '" vertico-repeat "resume last search" :column " general")
+  (" H" help-hydra/body "help")
+  (" x" my/scratch-buffer-other "scratch")
+  (" h" evil-ex-nohighlight "highlight")
+  (" o" indirect-open-hydra/body "indirect open")
+  (" f" find-hydra/body "find")
+  (" e" toggle-plugins/body "toggle plugins")
+  (" g" git-hydra/body "git")
+  ;; Exit Emacs (1 window) or window (>1 window)
+  (" q" my/save-and-close "Save and close window, or Emacs")
+  (" Q" evil-quit-all "Exit Emacs")
+  (" w" my/save-quietly "Save buffer")
+  ("ss" my/reload-init "source rc"))
+
+(defhydra toggle-plugins (:exit t :idle 1)
+  (" u" vundo "undo tree")
+  (" s" (progn (split-window-below) (find-file user-init-file)) "edit rc"))
+
+(defhydra indirect-open-hydra (:exit t :idle 1)
+  (" b" (clone-indirect-buffer nil t) "open in new buffer")
+  (" f" (my/clone-indirect-buffer-new-frame) "open in new frame"))
+
 (defhydra find-hydra (:exit t :idle 1)
   (" b" consult-buffer "Buffer")
   (" f" consult-find "File")
   (" t" consult-line "Text in buffer")
-  (" T" consult-ripgrep "Text in directory")
-  )
+  (" T" consult-ripgrep "Text in directory"))
 
-;; Git diff, git blame, reset buffer can be added using magit
 (defhydra git-hydra (:exit t :hint nil :idle 1)
   (" r" git-gutter:revert-hunk "revert hunk" :column " hunk")
   (" s" git-gutter:stage-hunk "stage hunk")
   (" p" git-gutter:popup-hunk "preview hunk")
   (" k" git-gutter:previous-hunk "previous hunk")
-  (" j" git-gutter:next-hunk  "next hunk")
-  (" S" magit-stage-buffer-file "stage buffer" :column " buffer")
+  (" j" git-gutter:next-hunk "next hunk")
+  (" S" magit-file-stage "stage buffer" :column " buffer")
   (" R" vc-revert "revert file" :column " hunk")
-  (" U" magit-unstage-buffer-file "unstage buffer")
+  (" U" magit-file-unstage "unstage buffer")
   (" g" magit-status "status" :column " magit")
   (" c" magit-commit "commit")
   (" C" magit-show-commit "show commit")
   (" L" magit-log-buffer-file "log")
   (" o" browse-at-remote "browse at remote")
-
   ;; C-j C-k previous/forward historic version
-  (" t" git-timemachine-toggle "toggle" :column " timemachine")
-  )
+  (" t" git-timemachine-toggle "toggle" :column " timemachine"))
 
 (defhydra help-hydra (:exit t :idle 1)
   (" a" consult-info "info pages" :column " help")
   (" A" apropos "apropos")
   (" k" helpful-key "key")
-
   (" b" embark-bindings "binding")
   (" f" helpful-callable "function")
   (" c" helpful-command "command")
@@ -4580,36 +4357,34 @@ With an active region, apply to every item in the region."
   (" M" my/describe-active-minor-mode "one mode")
   (" d" apropos-documentation "doc")
   (" v" helpful-variable "var")
-  (" V" my/help-custom-variable "my/custom-var")
   (" o" apropos-user-option "option")
-  (" e" apropos-value "value")
-  )
+  (" e" apropos-value "value"))
+;; }}}
 
-;; Org
+;;;; Org {{{
 (defhydra org-hydra (:hint nil :exit t :idle 1 )
   (" *" org-ctrl-c-star "make header" :column " org")
   (" -" org-ctrl-c-minus "make item")
   (" [" my/org-toggle-checkbox-item "checkbox: item")
   (" (" my/org-toggle-checkbox-list "checkbox: whole list")
-  (" B" citar-open       "BibTex")
+  (" B" citar-open "BibTex")
   (" c" org-clock-hydra/body "clock")
   (" C" calfw-org-open-calendar "calendar block view")
-  (" x" (lambda () (interactive) (org-capture nil "d")) "capture")
+  (" x" (org-capture nil "d") "capture")
   (" u" org-utility-hydra/body "org utility")
   (" s" my/org-sort "org sort")
   (" t" org-transclusion-hydra/body "transclusion")
   (" f" org-find-hydra/body "find")
-  (" m" org-maintenance-hydra/body       "maintenance")
+  (" m" org-maintenance-hydra/body "maintenance")
   (" o" org-indirect-open-hydra/body "indirect open")
   (" R" org-refile-hydra/body "refile")
   (" l" org-links-hydra/body "links")
   (" a" org-agenda "agenda")
-  (" A" (lambda() (interactive) (org-agenda nil "a")) "default agenda")
+  (" A" (org-agenda nil "a") "default agenda")
   (" p" org-set-property "set property")
   (" P" hydra-present/body "Presentation")
   (" g" org-goto-hydra/body "goto hydra")
-  (" b" org-cite/body "citations")
-  )
+  (" b" org-cite/body "citations"))
 
 (defhydra org-clock-hydra (:exit t :hint nil :idle 1)
   (" i" org-clock-in "in" :column "clock")
@@ -4621,10 +4396,109 @@ With an active region, apply to every item in the region."
   (" e" org-set-effort "effort")
   (" m" org-clock-modify-effort-estimate "modify current effort")
   (" r" org-clock-report "report")
-  (" d" org-clock-display "display subtree times")
-  (" v" my/org-columns-buffer  "column view")
-  )
+  (" D" org-clock-display "display subtree times")
+  (" v" my/org-columns-buffer "column view"))
 
+(defhydra org-goto-hydra (:exit t :idle 1)
+  (" g" consult-org-heading "file" :column "headings in file")
+  (" G" (consult-ripgrep my/notes-dir "#^\\*+ #") "headings in every org file")
+  (" B" (consult-org-heading t (my/open-org-files)) "headings in buffers")
+  (" a" consult-org-agenda "headings in agenda")
+  (" w" (my/consult-org-agenda-by-schedule "TODO<>\"DONE\"+TODO<>\"CANCELED\"+DEADLINE<\"<+7d>\"|TODO<>\"DONE\"+TODO<>\"CANCELED\"+SCHEDULED<\"<+7d>\"") "Tasks deadline/scheduled in one week")
+  (" n" (my/consult-org-agenda-by-priority "TODO=\"NEXT\"") "NEXT tasks")
+  (" r" org-refile-goto-last-stored "last refiled" :column "files")
+  (" c" (find-file (concat my/notes-dir "capture.org")) "capture.org")
+  (" i" (find-file (concat my/notes-dir "ideas.org")) "ideas.org")
+  (" p" (find-file (concat my/notes-dir "projects.org")) "projects.org")
+  (" t" (find-file (concat my/notes-dir "tasks.org")) "tasks.org"))
+
+(defhydra org-transclusion-hydra (:exit t :idle 1)
+  (" e" my/org-transclusion-edit-source "Edit" :column "")
+  (" a" org-transclusion-add "Add")
+  (" A" org-transclusion-add-all "Add all")
+  (" r" org-transclusion-remove "Remove")
+  (" R" org-transclusion-remove-all "Remove all")
+  (" m" org-transclusion-transient-menu "Transient menu")
+  (" n" my/citar-transclude-notes "Add paper notes transclusions"))
+
+(defhydra org-indirect-open-hydra (:exit t :idle 1)
+  (" b" (progn (org-tree-to-indirect-buffer) (other-window 1)) "open in new buffer")
+  (" f" (my/org-tree-to-indirect-buffer-new-frame) "open in new frame"))
+
+(defhydra org-find-hydra (:exit t :idle 1)
+  (" f" my/node-find "find node"))
+
+(defhydra org-utility-hydra (:exit t :idle 1)
+  (" i" my/node-insert "insert node" :column " node")
+  (" b" my/org-backlinks "node backlinks" :column " links")
+  (" B" (my/org-backlinks t) "file backlinks")
+  (" f" my/org-forward-links "node forwardlinks")
+  (" F" (my/org-forward-links t) "file forwardlinks")
+  (" s" my/org-backlinks-node "node sidecar" :column " sidecar")
+  (" S" my/org-backlinks-file "file sidecar")
+  (" g" org-roam-ui-mode "graph" :column " ")
+  (" h" org-id-get-create "make a heading a node")
+  (" a" my/node-add-alias "add alias")
+  (" A" my/node-remove-alias "remove alias"))
+
+(defhydra org-maintenance-hydra (:exit t :idle 1)
+  (" f" org-link-maint-consult "Find links with broken links or outdated description")
+  (" u" org-link-maint-fix "Fix links interactively")
+  (" U" (org-link-maint-fix t) "Fix links"))
+
+(defhydra org-refile-hydra (:exit t :idle 1)
+  (" ." my/org-refile-to-file "to current file" :column " refile to file")
+  (" c" my/org-refile-to-running-clock "to clocked")
+  (" t" (org-refile nil nil (list nil (concat my/notes-dir "tasks.org"))) "to tasks.org")
+  (" i" (my/org-refile-to-file nil (concat my/notes-dir "ideas.org")) "to ideas.org")
+  (" p" (my/org-refile-to-file nil (concat my/notes-dir "projects.org")) "to projects.org")
+  (" a" my/org-refile-with-preview "to all files")
+  (" T" org-ql-refile "Using text" :column "refile using")
+  (" v" avy-org-refile-as-child "Using visible headline")
+  (" l" my/org-refile-to-last "To last headline")
+  (" g" org-refile-goto-last-stored "goto refile" :column ""))
+
+(defhydra org-links-hydra (:exit t :idle 1)
+  (" y" my/org-yank-heading-link "Yank heading using ID, or CUSTOM_ID (if they exist) then heading" :column " links")
+  (" Y" my/org-yank-heading-custom-id-link "Yank heading using ID or create CUSTOM_ID yank using it" :column " links")
+  (" h" org-id-get-create "Create ID for a heading" :column "links")
+  (" e" org-insert-link "edit" :column " links") ; Edit link if it exists at point
+  (" t" my/org-toggle-previews "toggle previews and tables"))
+
+(defhydra org-cite (:exit t :hint nil :idle 1)
+  (" i" org-cite-insert "insert cite")
+  (" b" my/org-citar-cited-by-here "notes & papers citing paper")
+  (" o" (citar-open-files (file-name-base (buffer-file-name))) "Open file for the citar note in current buffer")
+  (" W" my/org-citar-where-cited-here "where/locations citing paper")
+  (" f" my/org-citar-cites-here "node forwardlinks")
+  (" F" (my/org-citar-cites-here t) "file forwardlinks"))
+
+(defhydra agenda-hydra (:exit t :idle 1)
+  (" g" org-goto-hydra/body "goto hydra" :column " org")
+  (" r" org-utility-hydra/body "org-utility")
+  (" R" org-refile-hydra/body "refile")
+  (" c" agenda-clock-hydra/body "clock" :column " agenda")
+  (" v" agenda-view-hydra/body "view")
+  (" l" org-agenda-log-mode "log")
+  (" f" org-agenda-follow-mode "follow"))
+
+(defhydra agenda-clock-hydra (:exit t :idle 1)
+  (" c" org-agenda-clock-cancel "cancel")
+  (" g" org-agenda-clock-goto "goto")
+  (" i" org-agenda-clock-in "in")
+  (" o" org-agenda-clock-out "out")
+  (" v" org-agenda-columns "column view")
+  (" r" org-agenda-clockreport-mode "report"))
+
+(defhydra agenda-view-hydra (:exit t :idle 1)
+  (" d" org-agenda-day-view "day")
+  (" w" org-agenda-week-view "week")
+  (" m" org-agenda-month-view "month")
+  (" y" org-agenda-year-view "year"))
+;; }}}
+
+;;;; Presenting {{{
+;; Show one heading at a time: j and k move, q quits
 (defun my/present--narrow ()
   "Narrow to the current heading's own text, excluding sub-headings."
   (org-back-to-heading t)
@@ -4654,7 +4528,7 @@ With an active region, apply to every item in the region."
 (defhydra hydra-present (:color amaranth
                                 :body-pre (progn (setq hydra-is-helpful nil)
                                                  (org-narrow-to-subtree)
-                                                 (org-show-subtree)
+                                                 (org-fold-show-subtree)
                                                  (text-scale-set 3))
                                 :post (progn (setq hydra-is-helpful t)
                                              (widen)
@@ -4664,268 +4538,128 @@ With an active region, apply to every item in the region."
   ("+" text-scale-increase)
   ("-" text-scale-decrease)
   ("q" nil :color blue))
+;; }}}
+;; }}}
 
-(defun get-open-org-files ()
-  "Return a list of files from open buffers that are in org-mode with an active element cache."
-  (seq-filter
-   (lambda (file)
-     (with-current-buffer (find-buffer-visiting file)
-       (and (derived-mode-p 'org-mode)
-            org-element-use-cache)))
-   (delq nil (mapcar #'buffer-file-name (buffer-list)))))
-
-(defhydra org-goto-hydra (:exit t :idle 1)
-  (" g" consult-org-heading "file" :column "headings in file")
-  (" G" (lambda () (interactive) (consult-ripgrep my/notes-dir "#^\\*+ #")) "headings in every org file")
-  (" B" (consult-org-heading t (get-open-org-files)) "headings in buffers")
-  (" a" consult-org-agenda "headings in agenda")
-  (" w" (my/consult-org-agenda-by-schedule "TODO<>\"DONE\"+TODO<>\"CANCELLED\"+DEADLINE<\"<+7d>\"|TODO<>\"DONE\"+TODO<>\"CANCELLED\"+SCHEDULED<\"<+7d>\"") "Tasks deadline/scheduled in one week")
-  (" n" (my/consult-org-agenda-by-priority "TODO=\"NEXT\"") "NEXT tasks")
-  (" r" org-refile-goto-last-stored "last refiled" :column "files")
-  (" c" (find-file (concat my/notes-dir "/capture.org")) "capture.org")
-  (" i" (find-file (concat my/notes-dir "/ideas.org")) "ideas.org")
-  (" p" (find-file (concat my/notes-dir "/projects.org")) "projects.org")
-  (" t" (find-file (concat my/notes-dir "/tasks.org")) "tasks.org")
-  )
-
-(defhydra org-transclusion-hydra (:exit t :idle 1)
-  (" e" my/org-transclusion-edit-source "Edit" :column "")
-  (" a" org-transclusion-add "Add")
-  (" A" org-transclusion-add-all "Add all")
-  (" r" org-transclusion-remove "Remove")
-  (" R" org-transclusion-remove-all "Remove all")
-  (" m" org-transclusion-transient-menu "Transient menu")
-  (" n" my/citar-transclude-notes "Add paper notes transclusions")
-  )
-
-(defun org-tree-to-indirect-buffer-new-frame (&optional arg)
-  "Open subtree in a new frame as an indirect buffer (always a new frame)."
-  (interactive "P")
-  (let ((org-indirect-buffer-display 'new-frame))
-    (org-tree-to-indirect-buffer arg)))
-
-(defhydra org-indirect-open-hydra (:exit t :idle 1)
-  (" b" (lambda () (interactive) (org-tree-to-indirect-buffer) (other-window 1)) "open in new buffer")
-  (" f" (org-tree-to-indirect-buffer-new-frame) "open in new frame")
-  )
-
-(defhydra org-find-hydra (:exit t :idle 1)
-  (" f" #'my/node-find "find node")
-  )
-
-(defhydra org-utility-hydra (:exit t :idle 1)
-  (" i" #'my/node-insert                                   "insert node" :column " node")
-  (" b" #'my/org-backlinks                                 "node backlinks" :column " links")
-  (" B" (lambda () (interactive) (my/org-backlinks t))     "file backlinks")
-  (" f" my/org-forward-links                               "node forwardlinks")
-  (" F" (lambda () (interactive) (my/org-forward-links t)) "file forwardlinks")
-  (" s" #'my/org-backlinks-node                             "node sidecar" :column " sidecar")
-  (" S" #'my/org-backlinks-file                             "file sidecar")
-  (" g" org-roam-ui-mode                                    "graph" :column " ")
-  (" h" org-id-get-create                                   "make a heading a node")
-  (" a" #'my/node-add-alias                                 "add alias")
-  (" A" #'my/node-remove-alias                              "remove alias")
-  )
-
-(defhydra org-maintenance-hydra (:exit t :idle 1)
-  (" f" #'org-link-maint-consult                            "Find links with broken links or outdated description")
-  (" u" #'org-link-maint-fix                                "Fix links interactively")
-  (" U" #'(lambda () (interactive) (org-link-maint-fix t))  "Fix links")
-  )
-
-(defhydra org-refile-hydra (:exit t :idle 1)
-  (" ." my/org-refile-to-file "to current file" :column " refile to file")
-  (" c" my/org-refile-to-running-clock "to clocked")
-  (" t" (org-refile nil nil (list nil (concat my/notes-dir "/tasks.org"))) "to tasks.org")
-  (" i" (my/org-refile-to-file nil (concat my/notes-dir "/ideas.org")) "to ideas.org")
-  (" p" (my/org-refile-to-file nil (concat my/notes-dir "/projects.org")) "to projects.org")
-  (" a" my/org-refile-with-preview "to all files")
-  (" T" org-ql-refile "Using text" :column "refile using")
-  (" v" avy-org-refile-as-child "Using visible headline")
-  (" l" my/org-refile-to-last "To last headline")
-  (" g" org-refile-goto-last-stored "goto refile" :column "")
-  )
-
-(defhydra org-links-hydra (:exit t :idle 1)
-  (" y" #'my/org-yank-heading-link              "Yank heading using ID, or CUSTOM_ID (if they exist) then heading" :column " links")
-  (" Y" #'my/org-yank-heading-custom-id-link "Yank heading using ID or create CUSTOM_ID yank using it" :column " links")
-  (" h" org-id-get-create                       "Create ID for a heading" :column "links")
-  (" e" org-insert-link "edit" :column " links") ; Edit link if it exists at point
-  (" t" (lambda () (interactive) (call-interactively #'org-link-beautify-mode) (call-interactively #'org-table-widget-mode) (let ((current-prefix-arg 12)) (call-interactively #'org-link-preview))) "toggle")
-  )
-
-;; Agenda
-(defhydra agenda-hydra (:exit t :idle 1)
-  (" c" agenda-clock-hydra/body "clock" :column " org")
-  (" g" org-goto-hydra/body "goto hydra")
-  (" r" org-utility-hydra/body "org-utility")
-  (" R" org-refile-hydra/body "refile")
-  (" c" agenda-clock-hydra/body "clock" :column " agenda")
-  (" v" agenda-view-hydra/body "view")
-  (" l" org-agenda-log-mode "log")
-  (" f"	org-agenda-follow-mode "follow")
-  )
-
-(defhydra agenda-clock-hydra (:exit t :idle 1)
-  (" c" org-agenda-clock-cancel "cancel")
-  (" g" org-agenda-clock-goto "goto")
-  (" i" org-agenda-clock-in "in")
-  (" o" org-agenda-clock-out "out")
-  (" v" org-agenda-columns "column view")
-  (" r" org-agenda-clockreport-mode "report"))
-
-(defhydra agenda-view-hydra (:exit t :idle 1)
-  (" d"	org-agenda-day-view "day")
-  (" w"	org-agenda-week-view "week")
-  (" m"	org-agenda-month-view "month")
-  (" y"	org-agenda-year-view "year"))
-
-(defhydra org-cite (:exit t :hint nil :idle 1)
-  (" i" org-cite-insert "insert cite")
-  (" b" #'my/org-citar-cited-by-here                          "notes & papers citing paper")
-  (" o" (lambda () (interactive) (citar-open-files (file-name-base (buffer-file-name)))) "Open file for the citar note in current buffer")
-  (" W" #'my/org-citar-where-cited-here                       "where/locations citing paper")
-  (" f" #'my/org-citar-cites-here                             "node forwardlinks")
-  (" F" (lambda () (interactive) (my/org-citar-cites-here t)) "file forwardlinks")
-  )
-
-;;;; }}}
-;;;; {{{ Programming
-;; LSP-mode
+;;; Programming {{{
 (use-package lsp-mode
-  :init
-  ;; (setenv "LSP_USE_PLISTS" "true")
-  (setq lsp-keymap-prefix "C-c l")
+  :commands (lsp lsp-deferred)
   :custom
-  (lsp-use-plist t)
-  (read-process-output-max (* 1024 1024))
+  (lsp-keymap-prefix "C-c l")
   (lsp-auto-guess-root t)
-  (lsp-log-io nil)
-  ;; (lsp-restart 'auto-restart)
-  ;; (lsp-enable-symbol-highlighting nil)
+  (lsp-completion-provider :none)       ; Corfu does it
   (lsp-enable-on-type-formatting nil)
-  (lsp-signature-auto-activate nil)
-  (lsp-prefer-capf t)
-  ;; (lsp-signature-render-documentation nil)
-  ;; (lsp-eldoc-hook nil)
-  ;; (lsp-modeline-code-actions-enable nil)
-  ;; (lsp-modeline-diagnostics-enable nil)
-  (lsp-headerline-breadcrumb-enable nil)
-  ;; (lsp-semantic-tokens-enable nil)
   (lsp-enable-folding nil)
-  ;; (lsp-enable-imenu nil)
-  (lsp-enable-snippet t)
-  ;; (read-process-output-max (* 1024 1024)) ;; 1MB
-  ;; (lsp-idle-delay 0.5)
-  ;; set prefix for lsp-command-keymap (few alternatives - "C-l", "C-c l")
-  :hook ((python-mode . lsp)
-         (lsp-mode . lsp-enable-which-key-integration))
-  :commands lsp
-  :config
-  ;; (setq lsp-enable-file-watchers nil)
-
-  (setq lsp-completion-provider :none)
-  (defun corfu-lsp-setup ()
+  (lsp-signature-auto-activate nil)
+  (lsp-headerline-breadcrumb-enable nil)
+  :preface
+  (defun my/lsp-corfu-setup ()
     (setq-local completion-styles '(orderless)
                 completion-category-defaults nil))
-  (add-hook 'lsp-mode-hook #'corfu-lsp-setup)
-  )
 
-(use-package lsp-ui :commands lsp-ui-mode)
-;; if you are helm user
-(use-package helm-lsp :commands helm-lsp-workspace-symbol)
+  ;; emacs-lsp-booster: https://github.com/blahgeek/emacs-lsp-booster
+  ;; It needs LSP_USE_PLISTS, which early-init.el sets.
+  (defun my/lsp-booster--advice-json-parse (old-fn &rest args)
+    "Read bytecode if present at point, else call OLD-FN with ARGS."
+    (or
+     (when (equal (following-char) ?#)
+       (let ((bytecode (read (current-buffer))))
+         (when (byte-code-function-p bytecode)
+           (funcall bytecode))))
+     (apply old-fn args)))
 
-;; Python
-(setq major-mode-remap-alist
-      '((python-mode . python-ts-mode)))
-(use-package lsp-pyright
-  :ensure t
-  :hook (python-ts-mode . (lambda ()
-                            (require 'lsp-pyright)
-                            (lsp)))
+  (defun my/lsp-booster--advice-final-command (old-fn cmd &optional test?)
+    "Prepend emacs-lsp-booster command to lsp CMD."
+    (let ((orig-result (funcall old-fn cmd test?)))
+      (if (and (not test?)                             ;; for check lsp-server-present?
+               (not (file-remote-p default-directory)) ;; see lsp-resolve-final-command, it would add extra shell wrapper
+               lsp-use-plists
+               (not (functionp 'json-rpc-connection))  ;; native json-rpc
+               (executable-find "emacs-lsp-booster"))
+          (progn
+            (when-let* ((command-from-exec-path (executable-find (car orig-result))))  ;; resolve command from exec-path (in case not found in $PATH)
+              (setcar orig-result command-from-exec-path))
+            (message "Using emacs-lsp-booster for %s!" orig-result)
+            (cons "emacs-lsp-booster" orig-result))
+        orig-result)))
+  :hook ((lsp-mode . my/lsp-corfu-setup)
+         (lsp-mode . lsp-enable-which-key-integration))
   :config
-  (setq lsp-pyright-diagnostic-mode "workspace")
-  )
+  (advice-add (if (fboundp 'json-parse-buffer) 'json-parse-buffer 'json-read)
+              :around #'my/lsp-booster--advice-json-parse)
+  (advice-add 'lsp-resolve-final-command
+              :around #'my/lsp-booster--advice-final-command))
 
-(setq treesit-language-source-alist
-      '((bash "https://github.com/tree-sitter/tree-sitter-bash")
-        (cmake "https://github.com/uyha/tree-sitter-cmake")
-        (css "https://github.com/tree-sitter/tree-sitter-css")
-        (dockerfile "https://github.com/camdencheek/tree-sitter-dockerfile")
-        (elisp "https://github.com/Wilfred/tree-sitter-elisp")
-        (go "https://github.com/tree-sitter/tree-sitter-go")
-        (html "https://github.com/tree-sitter/tree-sitter-html")
-        (javascript "https://github.com/tree-sitter/tree-sitter-javascript" "master" "src")
-        (json "https://github.com/tree-sitter/tree-sitter-json")
-        (make "https://github.com/alemuller/tree-sitter-make")
-        (markdown "https://github.com/ikatyang/tree-sitter-markdown")
-        (python "https://github.com/tree-sitter/tree-sitter-python")
-        (toml "https://github.com/tree-sitter/tree-sitter-toml")
-        (tsx "https://github.com/tree-sitter/tree-sitter-typescript" "master" "tsx/src")
-        (typescript "https://github.com/tree-sitter/tree-sitter-typescript" "master" "typescript/src")
-        (yaml "https://github.com/ikatyang/tree-sitter-yaml")))
-;;;; }}}
-;; elfeed {{{
+(use-package lsp-ui
+  :commands lsp-ui-mode)
+
+(use-package lsp-pyright
+  :custom (lsp-pyright-diagnostic-mode "workspace")
+  :preface
+  (defun my/lsp-python ()
+    (require 'lsp-pyright)
+    (lsp-deferred))
+  :hook (python-ts-mode . my/lsp-python))
+
+;; Emacs 31 offers to install the tree-sitter grammar when it is missing
+(use-package python
+  :ensure nil
+  :defer t
+  :init (add-to-list 'major-mode-remap-alist '(python-mode . python-ts-mode)))
+;; }}}
+
+;;; Elfeed {{{
 (use-package elfeed
+  :commands elfeed
   :custom
   (elfeed-search-title-max-width 80)
   (elfeed-search-remain-on-entry t)
-  :commands elfeed
-  :config
-  ;; Needed to make (setf (elfeed-meta ...)) work
-  ;; https://github.com/skeeto/elfeed/issues/292
-  (eval-when-compile (require 'elfeed-db))
-  (defun my/elfeed-parse-metadata (entry)
-    "Extract Points and Comments from Hacker News entry description."
+  (elfeed-search-face-alist '((unread elfeed-search-unread-title-face)
+                              (self_host elfeed-test)))
+  (elfeed-search-sort-function #'my/elfeed-sort)
+  :preface
+  (defface my/elfeed-search-authors-face
+    '((t :foreground "gold4"))
+    "Face for the authors in the search buffer."
+    :group 'elfeed)
 
+  (defun my/elfeed--number-in (regexp text)
+    "Return the number matched by group 1 of REGEXP in TEXT, or nil."
+    (when (and text (string-match regexp text))
+      (string-to-number (match-string 1 text))))
+
+  (defun my/elfeed-parse-metadata (entry)
+    "Store the points, comments and citations mentioned in ENTRY."
     (let* ((feed (elfeed-entry-feed entry))
-           (feed-url (elfeed-feed-url feed))
-           (feed-title (elfeed-feed-title feed))
-           (content-ref (elfeed-entry-content entry))
-           (content (elfeed-deref content-ref))
-           (points nil)
-           (comments nil)
-           (citations_num nil)
-           (influential_citations_num nil)
-           (references_num nil)
-           )
-      (cond ((string= feed-url  "https://hnrss.org/frontpage")
-             (setq points (when (string-match "Points: \\([0-9]+\\)" content)
-                            (string-to-number (match-string 1 content)))
-                   comments (when (string-match "# Comments: \\([0-9]+\\)" content)
-                              (string-to-number (match-string 1 content))))
-             )
-            ((string-match-p "lemmy" feed-url)
-             (setq points (when (string-match "\\([0-9]+\\) points" content)
-                            (string-to-number (match-string 1 content)))
-                   comments (when (string-match "\\([0-9]+\\) comments" content)
-                              (string-to-number (match-string 1 content)))))
-            ((string-match-p "Semantic Scholar Query" feed-title)
-             (setq citations_num (when (string-match "<b># Citations:</b> \\([0-9]+\\)" content)
-                                   (string-to-number (match-string 1 content)))
-                   influential_citations_num (when (string-match "<b># Influential Citations:</b> \\([0-9]+\\)" content)
-                                               (string-to-number (match-string 1 content)))
-                   references_num (when (string-match "<b># References:</b> \\([0-9]+\\)" content)
-                                    (string-to-number (match-string 1 content)))
-                   )
-             ))
-      (when points
-        (setf (elfeed-meta entry :points) points))
-      (when comments
-        (setf (elfeed-meta entry :comments) comments))
-      (when citations_num
-        (setf (elfeed-meta entry :citations_num) citations_num))
-      (when influential_citations_num
-        (setf (elfeed-meta entry :influential_citations_num) influential_citations_num))
-      (when references_num
-        (setf (elfeed-meta entry :references_num) references_num)))
-    )
-  (add-hook 'elfeed-new-entry-hook #'my/elfeed-parse-metadata)
+           (url (or (elfeed-feed-url feed) ""))
+           (title (or (elfeed-feed-title feed) ""))
+           (content (elfeed-deref (elfeed-entry-content entry))))
+      (pcase-dolist
+          (`(,key . ,regexp)
+           (cond
+            ((string= url "https://hnrss.org/frontpage")
+             '((:points . "Points: \\([0-9]+\\)")
+               (:comments . "# Comments: \\([0-9]+\\)")))
+            ((string-match-p "lemmy" url)
+             '((:points . "\\([0-9]+\\) points")
+               (:comments . "\\([0-9]+\\) comments")))
+            ((string-match-p "Semantic Scholar Query" title)
+             '((:citations_num . "<b># Citations:</b> \\([0-9]+\\)")
+               (:influential_citations_num . "<b># Influential Citations:</b> \\([0-9]+\\)")
+               (:references_num . "<b># References:</b> \\([0-9]+\\)")))))
+        (when-let* ((number (my/elfeed--number-in regexp content)))
+          (elfeed-meta--put entry key number)))))
 
   (defun my/elfeed-entry-capture-show ()
+    "Capture the selected entry in Org, and show it."
     (interactive)
     (let ((entry (elfeed-search-selected :single)))
-      (start-process-shell-command "" nil (concat "org_capture '" (elfeed-entry-link entry) "' '" (elfeed-entry-title entry)"'")) (elfeed-search-show-entry entry)))
+      (start-process-shell-command
+       "org_capture" nil
+       (format "org_capture %s %s"
+               (shell-quote-argument (elfeed-entry-link entry))
+               (shell-quote-argument (elfeed-entry-title entry))))
+      (elfeed-search-show-entry entry)))
 
   (defun my/elfeed-search-untag-unread-all-no-confirm ()
     "Untag `unread' from all entries in the list, like C-u, without confirmation."
@@ -4935,138 +4669,102 @@ With an active region, apply to every item in the region."
                 ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
         (elfeed-search-untag-unread))))
 
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "r") 'elfeed-search-clear-filter)
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "C")  'my/elfeed-entry-capture-show)
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "M-p")  'scroll-other-window-down)
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "M-n")  'scroll-other-window)
-
-
-
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "gj")  'elfeed-goodies/split-show-next)
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "gk")  'elfeed-goodies/split-show-prev)
-
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "o")  'elfeed-search-browse-url)
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "A")  'my/elfeed-search-untag-unread-all-no-confirm)
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map (kbd "q")  'save-buffers-kill-terminal)
-
-  (defun elfeed-format-relative-time (timestamp)
-    "Format TIMESTAMP as a relative time string."
-    (let* ((now (float-time (current-time)))       ;; Current time in seconds
-           (elapsed-seconds (- now timestamp))     ;; Elapsed time in seconds
-           (days (/ elapsed-seconds 86400))       ;; Days in elapsed time
-           (hours (/ elapsed-seconds 3600))       ;; Hours in elapsed time
-           (minutes (/ elapsed-seconds 60)))      ;; Minutes in elapsed time
-      (cond ((>= days 1) (format "%dd" days (if (= days 1) "")))
-            ((>= hours 1) (format "%dh" hours (if (= hours 1) "")))
-            ((>= minutes 1) (format "%dm" minutes (if (= minutes 1) "")))
+  (defun my/elfeed-relative-time (timestamp)
+    "Format TIMESTAMP as the time since then, like 3d, 5h or 12m."
+    (let ((minutes (/ (- (float-time) timestamp) 60)))
+      (cond ((>= minutes 1440) (format "%dd" (/ minutes 1440)))
+            ((>= minutes 60) (format "%dh" (/ minutes 60)))
+            ((>= minutes 1) (format "%dm" minutes))
             (t "<1m"))))
 
-  (set-face-attribute 'elfeed-search-date-face nil :foreground "blue1")
-
-  (defface elfeed-search-authors-face
-    '((((class color) (background light)) (:foreground "gold4"))
-      (((class color) (background dark))  (:foreground "gold4")))
-    "Face used in search mode for authors entry titles."
-    :group 'elfeed)
-  (setq elfeed-search-face-alist '((unread elfeed-search-unread-title-face) (self_host elfeed-test)))
-  (defun concatenate-authors (authors-list)
-    "Given AUTHORS-LIST, list of plists; return string of all authors
-concatenated."
-    (mapconcat
-     (lambda (author) (plist-get author :name))
-     authors-list ", "))
   (defun my/elfeed-search-print (entry)
     "Print ENTRY to the buffer."
-    (let* ((relative-time (elfeed-format-relative-time (elfeed-entry-date entry)))
-           (entry-title (or (elfeed-meta entry :title) (elfeed-entry-title entry) ""))
-           (feed (elfeed-entry-feed entry))
-           (feed-title
-            (when feed
-              (or (elfeed-meta feed :title) (elfeed-feed-title feed))))
-           (points (elfeed-meta entry :points))
-           (comments (elfeed-meta entry :comments))
-           (points (elfeed-meta entry :points))
-           (citations_num (elfeed-meta entry :citations_num))
-           (influential_citations_num (elfeed-meta entry :influential_citations_num))
-           (references_num (elfeed-meta entry :references_num))
-           (title-faces (elfeed-search--faces (elfeed-entry-tags entry)))
-           (authors (concatenate-authors
-                     (elfeed-meta entry :authors)))
-           (metadata (cond
-                      ((and points comments) (format "%4d  %4d 󰻞  " points comments))
-                      (points (format "%4d   " points))
-                      (comments (format "%4d 󰻞  " comments))
-                      ((string= feed-title "Papers") (format "%3d (%d) 󰄠 %3d 󰄝  " citations_num influential_citations_num references_num))
-                      (t "")))
-           (tags (mapcar #'symbol-name (elfeed-entry-tags entry)))
-           (tags-str (concat "("(mapconcat
-                                 (lambda (s) (propertize s 'face 'elfeed-search-tag-face))
-                                 tags ",") ")"))
-           (display-monitor-attributes-list)
+    (cl-flet ((column (text min max)
+                (elfeed-format-column
+                 (truncate-string-to-width text max nil nil "…")
+                 (elfeed-clamp min (string-width text) max)
+                 :left))
+              (number (key) (or (elfeed-meta entry key) 0)))
+      (let* ((title (or (elfeed-meta entry :title) (elfeed-entry-title entry) ""))
+             (feed (elfeed-entry-feed entry))
+             (feed-title (or (and feed (or (elfeed-meta feed :title) (elfeed-feed-title feed)))
+                             ""))
+             (papers (string= feed-title "Papers"))
+             (points (elfeed-meta entry :points))
+             (comments (elfeed-meta entry :comments))
+             (authors (mapconcat (lambda (author) (or (plist-get author :name) ""))
+                                 (elfeed-meta entry :authors) ", "))
+             (metadata
+              (cond
+               ((and points comments) (format "%4d  %4d 󰻞  " points comments))
+               (points (format "%4d   " points))
+               (comments (format "%4d 󰻞  " comments))
+               (papers (format "%3d (%d) 󰄠 %3d 󰄝  " (number :citations_num)
+                               (number :influential_citations_num) (number :references_num)))
+               (t "")))
+             (tags (format "(%s)" (mapconcat #'symbol-name (elfeed-entry-tags entry) ","))))
+        (insert (propertize (column (my/elfeed-relative-time
+                                     (float-time (elfeed-entry-date entry)))
+                                    3 3)
+                            'face 'elfeed-search-date-face)
+                " "
+                (column metadata 18 18))
+        (unless papers
+          (insert (propertize (column feed-title 16 20) 'face 'elfeed-search-feed-face) " "
+                  (propertize (column tags 18 30) 'face 'elfeed-search-tag-face) " "))
+        (let ((width (elfeed-clamp elfeed-search-title-min-width
+                                   (- (window-width) 10 elfeed-search-trailing-width)
+                                   150)))
+          (insert (propertize (elfeed-format-column
+                               (truncate-string-to-width title 150 nil nil "…") width :left)
+                              'face (elfeed-search--faces (elfeed-entry-tags entry))
+                              'kbd-help title)
+                  "  "
+                  (propertize (column authors 16 79)
+                              'face 'my/elfeed-search-authors-face 'kbd-help authors))))))
 
-           (date-column (elfeed-format-column
-                         relative-time (elfeed-clamp 2 3 3) :left))
-           (title-max-width 150)
-           (title-width (- (window-width) 10 elfeed-search-trailing-width))
-           (entry-title-column (elfeed-format-column
-                                (truncate-string-with-ellipsis entry-title title-max-width) (elfeed-clamp elfeed-search-title-min-width title-width title-max-width) :left))
-           (tag-column (elfeed-format-column
-                        tags-str (elfeed-clamp 18 (length tags-str) 30) :left))
-           (metadata-column (elfeed-format-column
-                             metadata (elfeed-clamp 18 18 18) :left))
-           (authors-max-width 79)
-           (authors-column (elfeed-format-column
-                            (truncate-string-with-ellipsis authors authors-max-width) (elfeed-clamp 16 (length authors) authors-max-width) :left))
-           (feed-title-column (elfeed-format-column
-                               feed-title (elfeed-clamp 16 (length feed-title) 20) :left))
-           )
-      (insert (propertize date-column 'face 'elfeed-search-date-face) " ")
-      (insert metadata-column)
-      ;; Remove tag and feed title when showing papers
-      (when (not (string= feed-title "Papers"))
-        (insert (propertize feed-title-column 'face 'elfeed-search-feed-face) " ")
-        (insert (propertize tag-column 'face 'elfeed-search-tag-face) " "))
-      (insert (propertize entry-title-column 'face title-faces 'kbd-help entry-title) "  ")
-      (insert (propertize authors-column 'face 'elfeed-search-authors-face 'kbd-help authors))
-      ))
-
+  (defun my/elfeed-sort (a b)
+    "Sort entries A and B on feed title, and then newest first."
+    (let ((title-a (or (elfeed-feed-title (elfeed-entry-feed a)) ""))
+          (title-b (or (elfeed-feed-title (elfeed-entry-feed b)) "")))
+      (if (string= title-a title-b)
+          (> (elfeed-entry-date a) (elfeed-entry-date b))
+        (string< title-a title-b))))
+  :init
+  (custom-set-faces
+   '(elfeed-search-date-face ((t (:foreground "blue1")))))
+  :config
   (setq elfeed-search-print-entry-function #'my/elfeed-search-print)
+  (add-hook 'elfeed-new-entry-hook #'my/elfeed-parse-metadata)
+  (evil-collection-define-key 'normal 'elfeed-search-mode-map
+    (kbd "r") #'elfeed-search-clear-filter
+    (kbd "C") #'my/elfeed-entry-capture-show
+    (kbd "o") #'elfeed-search-browse-url
+    (kbd "A") #'my/elfeed-search-untag-unread-all-no-confirm
+    (kbd "q") #'save-buffers-kill-terminal
+    (kbd "gj") #'elfeed-goodies/split-show-next
+    (kbd "gk") #'elfeed-goodies/split-show-prev
+    (kbd "M-n") #'scroll-other-window
+    (kbd "M-p") #'scroll-other-window-down))
 
-  (defun my-elfeed-tag-sort (a b)
-    "Sort on feed title then date"
-    (let* ((a-title (elfeed-feed-title (elfeed-entry-feed a)))
-           (b-title (elfeed-feed-title (elfeed-entry-feed b))))
-      (if (string= a-title b-title)
-          (< (elfeed-entry-date b) (elfeed-entry-date a)))
-      (string< a-title b-title)))
-
-  (setf elfeed-search-sort-function #'my-elfeed-tag-sort)
-  )
-
+;; The feeds are listed in an Org file
 (use-package elfeed-org
   :after elfeed
+  :demand t
   :custom (rmh-elfeed-org-files (list (concat my/notes-dir "feeds.org")))
-  :config (elfeed-org)
-  )
+  :config (elfeed-org))
 
+;; Show entries in a pane below the list
 (use-package elfeed-goodies
   :after elfeed
+  :demand t
   :custom
   (elfeed-goodies/entry-pane-position 'bottom)
   (elfeed-goodies/switch-to-entry nil)
   (elfeed-goodies/feed-source-column-width 50)
   (elfeed-goodies/tag-column-width 50)
   (elfeed-show-entry-switch #'elfeed-goodies/switch-pane)
-  (elfeed-show-entry-delete #'elfeed-goodies/delete-pane)
-  :config
-  (require 'elfeed-goodies)
-
-  (setq elfeed-search-print-entry-function #'my/elfeed-search-print)
-  )
-
-(use-package link-hint
-  :ensure t
-  :bind
-  ("C-c l o" . link-hint-open-link)
-  ("C-c l c" . link-hint-copy-link))
+  (elfeed-show-entry-delete #'elfeed-goodies/delete-pane))
 ;; }}}
+
+;;; init.el ends here

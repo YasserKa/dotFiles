@@ -5,6 +5,12 @@
 
 (require 'cl-lib)
 
+;; From org-table-widget, which loads this file.
+(declare-function org-table-widget--line-cells "org-table-widget" ())
+(declare-function org-table-widget--cookie-row-p "org-table-widget" (cells))
+(declare-function org-table-widget--char-pixel-width "org-table-widget" (window))
+(declare-function org-table-widget--wrap-pixels "org-table-widget" (text pixels window))
+
 (defvar my/org-table-widget-max-column-width 40
   "Default maximum column width in characters, or nil for no limit.
 A width cookie such as <20> or <r20> overrides it for its column.")
