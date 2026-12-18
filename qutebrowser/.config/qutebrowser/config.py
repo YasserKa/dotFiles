@@ -86,28 +86,6 @@ c.bindings.commands = {
             "spawn --userscript ~/.config/qutebrowser/userscripts/open_download"
             " --delete --recent"
         ),
-        ",ht": (
-            "jseval --quiet"
-            " document.querySelector('hypothesis-sidebar').shadowRoot."
-            "querySelector('[aria-label=\"Annotation"
-            " sidebar\"]').click()"
-        ),
-        ",hT": (
-            "jseval --quiet"
-            " document.querySelector('hypothesis-sidebar').shadowRoot."
-            "querySelector('[aria-label=\"Show"
-            " highlights\"]').click()"
-        ),
-        ",hh": (
-            "spawn --userscript"
-            " ~/.config/qutebrowser/userscripts/hypothesis_highlight_and_yank_link"
-            " highlight"
-        ),
-        ",ha": (
-            "spawn --userscript"
-            " ~/.config/qutebrowser/userscripts/hypothesis_highlight_and_yank_link"
-            " annotate"
-        ),
         # Yank/Goto URL without anchors
         "yp": (
             "spawn --userscript"
