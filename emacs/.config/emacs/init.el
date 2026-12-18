@@ -4505,7 +4505,9 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (let ((beg (point))
         (end (save-excursion (outline-next-heading) (point))))
     (narrow-to-region beg end)
-    (org-fold-show-entry)))
+    (org-fold-show-entry)
+    (when (bound-and-true-p org-table-widget-mode)
+      (org-table-widget-refresh))))
 
 (defun my/present-next ()
   (interactive)
