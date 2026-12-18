@@ -4524,13 +4524,20 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
     (outline-previous-heading)
     (unless (org-at-heading-p) (goto-char pos)))   ; stay on first slide
   (my/present--narrow))
+(defvar my/present--blink nil)
 
 (defhydra hydra-present (:color amaranth
                                 :body-pre (progn (setq hydra-is-helpful nil)
-                                                 (org-narrow-to-subtree)
-                                                 (org-fold-show-subtree)
+                                                 (global-hl-line-mode -1)
+                                                 (setq my/present--blink blink-cursor-mode)
+                                                 (blink-cursor-mode -1)
+                                                 (internal-show-cursor nil nil)
+                                                 (my/present--narrow)
                                                  (text-scale-set 3))
                                 :post (progn (setq hydra-is-helpful t)
+                                             (global-hl-line-mode 1)
+                                             (internal-show-cursor nil t)
+                                             (when my/present--blink (blink-cursor-mode 1))
                                              (widen)
                                              (text-scale-set 0)))
   ("j" my/present-next)
