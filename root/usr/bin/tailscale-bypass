@@ -1,0 +1,109 @@
+#!/bin/bash
+# Route selected destinations, and selected system users, around Tailscale.
+# Usage: tailscale-bypass start|stop
+#
+# Every rule this script owns sits at priority 5267-5269, just before
+# Tailscale's own "lookup 52" rule at 5270. Tailscale uses 5210, 5230, 5250
+# and 5270, so clearing 5267-5269 never touches Tailscale's rules.
+# "start" clears first, then adds, so it can be run any number of times.
+
+set -u
+
+PRIO=5269
+PRIO6_MAIN=5268
+PRIO_TS_KEEP=5267 # bypassed users still reach Tailscale addresses (MagicDNS etc.)
+TS_TABLE=52
+TS_V4=100.64.0.0/10
+TS_V6=fd7a:115c:a1e0::/48
+
+# IPv4 destinations to send via the normal (non-Tailscale) route
+V4_DEST=(
+	199.232.0.0/16 # Imgur (Fastly)
+	151.101.0.0/16 # Imgur, arXiv (Fastly)
+	213.160.77.191 # EmacsWiki
+	130.238.7.111  # DiVA
+)
+
+# IPv4 networks that also get an explicit route via the LAN gateway
+V4_GW_ROUTES=(
+	199.232.0.0/16
+	151.101.0.0/16
+)
+
+# IPv6 networks to make unreachable, so apps fall back to IPv4
+V6_BLOCK=(
+	2a00:1450::/32 # Google (Scholar)
+)
+
+# System users whose traffic should bypass Tailscale entirely
+BYPASS_USERS=(
+	geoclue
+)
+
+clear_rules() {
+	for fam in -4 -6; do
+		for p in "$PRIO_TS_KEEP" "$PRIO6_MAIN" "$PRIO"; do
+			while ip "$fam" rule del priority "$p" 2>/dev/null; do :; done
+		done
+	done
+	for n in "${V4_GW_ROUTES[@]}"; do
+		ip -4 route del "$n" 2>/dev/null
+	done
+	for n in "${V6_BLOCK[@]}"; do
+		ip -6 route del unreachable "$n" 2>/dev/null
+	done
+	return 0
+}
+
+start() {
+	clear_rules
+
+	for d in "${V4_DEST[@]}"; do
+		ip -4 rule add to "$d" lookup main priority "$PRIO"
+	done
+
+	gw=$(ip -4 route show default table main | awk '/via/ {print $3; exit}')
+	if [ -n "$gw" ]; then
+		for n in "${V4_GW_ROUTES[@]}"; do
+			ip -4 route replace "$n" via "$gw"
+		done
+	else
+		echo "warning: no IPv4 default gateway in the main table" >&2
+	fi
+
+	for n in "${V6_BLOCK[@]}"; do
+		ip -6 rule add to "$n" lookup main priority "$PRIO"
+		ip -6 route replace unreachable "$n"
+	done
+
+	for u in "${BYPASS_USERS[@]}"; do
+		if ! uid=$(id -u "$u" 2>/dev/null); then
+			echo "skipping $u: no such user" >&2
+			continue
+		fi
+		# Keep traffic to Tailscale's own addresses (e.g. MagicDNS at
+		# 100.100.100.100) inside Tailscale, or DNS lookups hang.
+		ip -4 rule add uidrange "$uid-$uid" to "$TS_V4" lookup "$TS_TABLE" priority "$PRIO_TS_KEEP"
+		ip -6 rule add uidrange "$uid-$uid" to "$TS_V6" lookup "$TS_TABLE" priority "$PRIO_TS_KEEP"
+		ip -4 rule add uidrange "$uid-$uid" lookup main priority "$PRIO"
+		# IPv6: use the main table if it has a route, otherwise fail fast
+		# so the app falls back to IPv4 instead of leaking through Tailscale.
+		ip -6 rule add uidrange "$uid-$uid" lookup main priority "$PRIO6_MAIN"
+		ip -6 rule add uidrange "$uid-$uid" unreachable priority "$PRIO"
+	done
+
+	ip route flush cache 2>/dev/null
+	return 0
+}
+
+case "${1:-}" in
+	start) start ;;
+	stop)
+		clear_rules
+		ip route flush cache 2>/dev/null
+		;;
+	*)
+		echo "usage: $0 start|stop" >&2
+		exit 2
+		;;
+esac
