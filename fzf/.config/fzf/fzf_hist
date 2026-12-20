@@ -1,0 +1,39 @@
+#!/usr/bin/env zsh
+# Emit zsh history, newest first, NUL-separated: num<TAB>date time<TAB>highlighted command
+
+emulate -L zsh
+zmodload zsh/parameter
+builtin fc -p "$HISTFILE" "$HISTSIZE" 0
+
+typeset -A seen
+local num date time cmd
+builtin fc -rli 1 | while read -r num date time _; do
+  num=${num%\*}
+  cmd=${history[$num]}
+  (( ${+seen[$cmd]} )) && continue
+  seen[$cmd]=1
+  printf '%s\t%s %s\t%s\0' "$num" "$date" "$time" "$cmd"
+done | perl -0 -lne '
+  my ($n, $t, $c) = split /\t/, $_, 3;
+  my %C = (cmd => "1;34", flag => "36", str => "33", var => "35",
+           op  => "1;31", com  => "2;3", asg => "35");
+  my ($o, $cp, $cont) = ("", 1, 0);
+  while ($c =~ /\G(?:(\s+)|(#[^\n]*)|("(?:[^"\\]|\\.)*"?|\x27[^\x27]*\x27?)|(\$\{[^}]*\}?|\$\w+|\$\(|`)|(\|\||&&|[|;&()]+|[<>]+&?\d*)|([^\s|&;<>()"\x27\$`]+)|(.))/gs) {
+    my ($ws, $com, $str, $v, $op, $w, $other) = ($1, $2, $3, $4, $5, $6, $7);
+    if (defined $ws) { $o .= $ws; $cp = 1 if $ws =~ /\n/ && !$cont; next }
+    $cont = 0;
+    if    (defined $com) { $o .= "\e[$C{com}m$com\e[0m" }
+    elsif (defined $str) { $o .= "\e[$C{str}m$str\e[0m"; $cp = 0 }
+    elsif (defined $v)   { $o .= "\e[$C{var}m$v\e[0m"; $cp = ($v eq q{$(} || $v eq q{`}) ? 1 : 0 }
+    elsif (defined $op)  { $o .= "\e[$C{op}m$op\e[0m"; $cp = 1 if $op =~ /[|;&(]$/ && $op !~ /[<>]/ }
+    elsif (defined $w) {
+      if    ($cp && $w =~ /^\w+=/) { $o .= "\e[$C{asg}m$w\e[0m" }
+      elsif ($cp) { $o .= "\e[$C{cmd}m$w\e[0m";
+                    $cp = $w =~ /^(sudo|doas|env|time|nohup|exec|command|builtin|noglob|nice|xargs)$/ ? 1 : 0 }
+      elsif ($w =~ /^-/) { $o .= "\e[$C{flag}m$w\e[0m" }
+      else  { $o .= $w; $cont = 1 if $w =~ /\\$/ }
+    }
+    else { $o .= $other }
+  }
+  print "\e[37;2m$n\e[0m\t\e[1;32m$t\e[0m \t$o";
+'

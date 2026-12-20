@@ -259,46 +259,26 @@ if command -v fzf > /dev/null; then
 fi
 
 # Add timestamp to fzf history
-# This disables fzf's line wrapping because of fc's limitations https://github.com/junegunn/fzf/issues/1049
-# Add functionality to remove history entries (check fzf config)
-# https://github.com/junegunn/fzf/discussions/3629#discussioncomment-8475902
-source <(fzf --zsh | sed -e '/zmodload/s/perl/perl_off/' -e '/selected/s/fc -rl 1/fc -rli 1 | awk '\''{$1 = "\\033[2;37m" $1 "\\033[0m"; $2 = "\\033[1;32m" $2; $3 = $3 "\\033[0m"; for (i=4; i<=NF; i++) $i = "\\033[1;38m" $i "\\033[0m"; print}'\''/' \
-| awk '
-  /fzf-history-widget\(\)/ {
-  print;
-  flag = 1;
-  next
-}
-/setopt/ {
-print
-if (flag) {
-  print "  # appends the current shell history buffer to the HISTFILE";
-  print "  builtin fc -AI $HISTFILE";
-  print "  # pushes entries from the $HISTFILE onto a stack and uses this history";
-  print "  builtin fc -p $HISTFILE $HISTSIZE $SAVEHIST";
-}
-next
-}
+source <(fzf --zsh)
 
-/FZF_DEFAULT_OPTS/ {
-if (flag) {
-gsub(/\+m/, "--multi"); print
-} else {
-print
+fzf-history-widget-ml() {
+  setopt localoptions pipefail no_aliases 2>/dev/null
+  builtin fc -AI $HISTFILE
+  builtin fc -p $HISTFILE $HISTSIZE $SAVEHIST
+  local selected
+  selected=$($XDG_CONFIG_HOME/fzf/fzf_hist |
+    FZF_DEFAULT_OPTS="$FZF_DEFAULT_OPTS $FZF_CTRL_R_OPTS --read0 --multi --query=${(qqq)LBUFFER}" fzf)
+  local ret=$?
+  if [[ -n $selected ]]; then
+    BUFFER=$selected
+    CURSOR=$#BUFFER
+  fi
+  builtin fc -R $HISTFILE
+  zle reset-prompt
+  return $ret
 }
-next
-}
-
-/zle reset-prompt/ {
-if (flag) {
-  print "  # Read the history from the history file into the history list"
-  print "  builtin fc -R $HISTFILE";
-  flag = 0
-}
-print
-}
-{ print }
-')
+zle -N fzf-history-widget-ml
+bindkey '^R' fzf-history-widget-ml
 
 # Autojumping {{{
 # add zsh hook
