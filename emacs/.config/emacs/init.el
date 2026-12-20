@@ -1961,7 +1961,7 @@ Return it as (NAME FILE REGEXP POS), like `org-refile-get-location'."
              (mapcar #'car targets)
              :prompt (or prompt "Refile to: ")
              :require-match t
-             :sort nil
+             :sort t
              :category 'org-heading
              :history 'org-refile-history
              :state (lambda (action cand)
