@@ -1,7 +1,7 @@
 ;;; early-init.el --- Pre-GUI, pre-package startup settings -*- lexical-binding: t; -*-
 
 ;;; Package manager {{{
-;; Elpaca (like straight) replaces package.el, so keep it from activating.
+;; Elpaca replaces package.el, so keep it from activating.
 (setq package-enable-at-startup nil)
 
 ;; Uncomment when profiling, then run M-x use-package-report.

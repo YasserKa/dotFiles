@@ -97,14 +97,17 @@
   (kept-new-versions 20)
   (kept-old-versions 5))
 
+;; Automatically reverts buffer when file changes
 (use-package autorevert
   :ensure nil
   :config (global-auto-revert-mode 1))
 
+;; Point goes to the last place where it was last
 (use-package saveplace
   :ensure nil
   :config (save-place-mode 1))
 
+;; Save minibuffer history
 (use-package savehist
   :ensure nil
   :custom
@@ -133,6 +136,7 @@
 (when (daemonp)
   (advice-add 'command-execute :around #'my/command-with-high-gc))
 
+;; Construct unique buffer names for files with same name
 (use-package uniquify
   :ensure nil
   :custom (uniquify-buffer-name-style 'forward)) ; dir/file instead of file<2>
@@ -162,8 +166,17 @@
   (other-window 1)
   (scratch-buffer))
 
+;; Better help
 (use-package helpful
-  :defer t)
+  :defer t
+  :config
+  ;; Improve embark's help
+  (with-eval-after-load 'embark
+    (keymap-set embark-symbol-map   "h" #'helpful-symbol)
+    (keymap-set embark-variable-map "h" #'helpful-variable)
+    (keymap-set embark-function-map "h" #'helpful-callable)
+    (keymap-set embark-command-map  "h" #'helpful-command))
+  )
 
 ;; Open some file types in external programs
 (use-package openwith
@@ -173,7 +186,7 @@
              '("mpg" "mpeg" "mp3" "mp4" "avi" "wmv" "wav" "mov" "flv" "ogm" "ogg" "mkv"))
            "mpv" (file))
           (,(openwith-make-extension-regexp '("pdf" "epub" "djvu"))
-           "okular" (file))
+           "zathura" (file))
           (,(openwith-make-extension-regexp '("markdown"))
            ,(getenv "EDITOR_GUI") (file))))
   (openwith-mode 1))
@@ -381,6 +394,7 @@ On an Org list item, paste as a new item."
   :if (not (display-graphic-p))
   :config (evil-terminal-cursor-changer-activate))
 
+;; Move where I mean
 (use-package mwim
   :defer t)
 
@@ -403,7 +417,11 @@ On an Org list item, paste as a new item."
 
 (use-package evil-numbers
   :config
-  (evil-define-key '(normal visual) 'global (kbd "C-a") #'evil-numbers/inc-at-pt))
+  (define-key evil-normal-state-map (kbd "C-a") #'evil-numbers/inc-at-pt)
+  (define-key evil-normal-state-map (kbd "C-S-a") #'evil-numbers/dec-at-pt)
+  (define-key evil-normal-state-map (kbd "g +") #'evil-numbers/inc-at-pt)
+  (define-key evil-normal-state-map (kbd "g -") #'evil-numbers/dec-at-pt)
+  )
 
 (use-package expand-region
   :config
@@ -445,15 +463,11 @@ On an Org list item, paste as a new item."
   (when (fboundp 'set-fringe-mode) (set-fringe-mode 0)))
 
 (use-package windresize
-  :custom (windresize-increment 5)
+  :custom
+  (windresize-default-increment 5)
   :config
-  (evil-define-key 'normal 'global
-    (kbd "C-S-h") #'windresize-left
-    (kbd "C-S-j") #'windresize-down
-    (kbd "C-S-k") #'windresize-up
-    (kbd "C-S-l") #'windresize-right))
+  (setq windresize-increment windresize-default-increment))
 
-;; Enlarge the focused window. C-w m toggles.
 (use-package golden-ratio
   :demand t
   :preface
@@ -534,10 +548,12 @@ On an Org list item, paste as a new item."
   :custom (display-line-numbers-type 'relative)
   :hook ((text-mode prog-mode conf-mode) . display-line-numbers-mode))
 
+;; Highlight current line
 (use-package hl-line
   :ensure nil
   :config (global-hl-line-mode 1))
 
+;; Highlight paren pair
 (use-package paren
   :ensure nil
   :custom (show-paren-delay 0)
@@ -867,6 +883,73 @@ and (char-before (1- (point))) is the char before it."
 ;; Used by lsp-mode to show diagnostics
 (use-package flycheck
   :defer t)
+;; }}}
+
+;;; Programming {{{
+(use-package lsp-mode
+  :commands (lsp lsp-deferred)
+  :custom
+  (lsp-keymap-prefix "C-c l")
+  (lsp-auto-guess-root t)
+  (lsp-completion-provider :none)       ; Corfu does it
+  (lsp-enable-on-type-formatting nil)
+  (lsp-enable-folding nil)
+  (lsp-signature-auto-activate nil)
+  (lsp-headerline-breadcrumb-enable nil)
+  :preface
+  (defun my/lsp-corfu-setup ()
+    (setq-local completion-styles '(orderless)
+                completion-category-defaults nil))
+
+  ;; emacs-lsp-booster: https://github.com/blahgeek/emacs-lsp-booster
+  ;; It needs LSP_USE_PLISTS, which early-init.el sets.
+  (defun my/lsp-booster--advice-json-parse (old-fn &rest args)
+    "Read bytecode if present at point, else call OLD-FN with ARGS."
+    (or
+     (when (equal (following-char) ?#)
+       (let ((bytecode (read (current-buffer))))
+         (when (byte-code-function-p bytecode)
+           (funcall bytecode))))
+     (apply old-fn args)))
+
+  (defun my/lsp-booster--advice-final-command (old-fn cmd &optional test?)
+    "Prepend emacs-lsp-booster command to lsp CMD."
+    (let ((orig-result (funcall old-fn cmd test?)))
+      (if (and (not test?)                             ;; for check lsp-server-present?
+               (not (file-remote-p default-directory)) ;; see lsp-resolve-final-command, it would add extra shell wrapper
+               lsp-use-plists
+               (not (functionp 'json-rpc-connection))  ;; native json-rpc
+               (executable-find "emacs-lsp-booster"))
+          (progn
+            (when-let* ((command-from-exec-path (executable-find (car orig-result))))  ;; resolve command from exec-path (in case not found in $PATH)
+              (setcar orig-result command-from-exec-path))
+            (message "Using emacs-lsp-booster for %s!" orig-result)
+            (cons "emacs-lsp-booster" orig-result))
+        orig-result)))
+  :hook ((lsp-mode . my/lsp-corfu-setup)
+         (lsp-mode . lsp-enable-which-key-integration))
+  :config
+  (advice-add (if (fboundp 'json-parse-buffer) 'json-parse-buffer 'json-read)
+              :around #'my/lsp-booster--advice-json-parse)
+  (advice-add 'lsp-resolve-final-command
+              :around #'my/lsp-booster--advice-final-command))
+
+(use-package lsp-ui
+  :commands lsp-ui-mode)
+
+(use-package lsp-pyright
+  :custom (lsp-pyright-diagnostic-mode "workspace")
+  :preface
+  (defun my/lsp-python ()
+    (require 'lsp-pyright)
+    (lsp-deferred))
+  :hook (python-ts-mode . my/lsp-python))
+
+;; Emacs 31 offers to install the tree-sitter grammar when it is missing
+(use-package python
+  :ensure nil
+  :defer t
+  :init (add-to-list 'major-mode-remap-alist '(python-mode . python-ts-mode)))
 ;; }}}
 
 ;;; Git {{{
@@ -1602,7 +1685,6 @@ Shows the list and asks before deleting. Files go to the system trash."
                 "pdf" "epub" "mp4" "mkv" "webm" "mp3" "flac")
         eos)
     "File links matching this get org-link-beautify's full preview.")
-
 
   (defun my/org-link-file-preview (ov path link)
     "Native Org preview for images, beautify for other media, icon + description otherwise.
@@ -3149,20 +3231,6 @@ With HIDE-OTHER-HEADINGS, fold everything else."
   (defun my/org-reveal-hide-other (&rest _)
     (my/org-reveal t))
 
-  (defun my/org-open-all-links-in-subtree ()
-    "Open all the links in the current subtree.
-Note: this uses Org's internal variable `org-link--search-failed'."
-    (interactive)
-    (save-excursion
-      (save-restriction
-        (org-narrow-to-subtree)
-        (goto-char (point-min))
-        (let ((inhibit-message t)
-              (message-log-max nil))
-          (setq org-link--search-failed nil)
-          (while (progn (org-next-link)
-                        (not org-link--search-failed))
-            (org-open-at-point))))))
   :config
   (dolist (cmd '(org-agenda-goto
                  org-agenda-switch-to
@@ -4158,6 +4226,165 @@ transclusion is refreshed on save or when the buffer is closed."
 ;; }}}
 ;; }}}
 
+;;; Elfeed {{{
+(use-package elfeed
+  :commands elfeed
+  :custom
+  (elfeed-search-title-max-width 80)
+  (elfeed-search-remain-on-entry t)
+  (elfeed-search-face-alist '((unread elfeed-search-unread-title-face)
+                              (self_host elfeed-test)))
+  (elfeed-search-sort-function #'my/elfeed-sort)
+  :preface
+  (defface my/elfeed-search-authors-face
+    '((t :foreground "gold4"))
+    "Face for the authors in the search buffer."
+    :group 'elfeed)
+
+  (defun my/elfeed--number-in (regexp text)
+    "Return the number matched by group 1 of REGEXP in TEXT, or nil."
+    (when (and text (string-match regexp text))
+      (string-to-number (match-string 1 text))))
+
+  (defun my/elfeed-parse-metadata (entry)
+    "Store the points, comments and citations mentioned in ENTRY."
+    (let* ((feed (elfeed-entry-feed entry))
+           (url (or (elfeed-feed-url feed) ""))
+           (title (or (elfeed-feed-title feed) ""))
+           (content (elfeed-deref (elfeed-entry-content entry))))
+      (pcase-dolist
+          (`(,key . ,regexp)
+           (cond
+            ((string= url "https://hnrss.org/frontpage")
+             '((:points . "Points: \\([0-9]+\\)")
+               (:comments . "# Comments: \\([0-9]+\\)")))
+            ((string-match-p "lemmy" url)
+             '((:points . "\\([0-9]+\\) points")
+               (:comments . "\\([0-9]+\\) comments")))
+            ((string-match-p "Semantic Scholar Query" title)
+             '((:citations_num . "<b># Citations:</b> \\([0-9]+\\)")
+               (:influential_citations_num . "<b># Influential Citations:</b> \\([0-9]+\\)")
+               (:references_num . "<b># References:</b> \\([0-9]+\\)")))))
+        (when-let* ((number (my/elfeed--number-in regexp content)))
+          (elfeed-meta--put entry key number)))))
+
+  (defun my/elfeed-entry-capture-show ()
+    "Capture the selected entry in Org, and show it."
+    (interactive)
+    (let ((entry (elfeed-search-selected :single)))
+      (start-process-shell-command
+       "org_capture" nil
+       (format "org_capture %s %s"
+               (shell-quote-argument (elfeed-entry-link entry))
+               (shell-quote-argument (elfeed-entry-title entry))))
+      (elfeed-search-show-entry entry)))
+
+  (defun my/elfeed-search-untag-unread-all-no-confirm ()
+    "Untag `unread' from all entries in the list, like C-u, without confirmation."
+    (interactive)
+    (let ((current-prefix-arg '(4)))
+      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
+                ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
+        (elfeed-search-untag-unread))))
+
+  (defun my/elfeed-relative-time (timestamp)
+    "Format TIMESTAMP as the time since then, like 3d, 5h or 12m."
+    (let ((minutes (/ (- (float-time) timestamp) 60)))
+      (cond ((>= minutes 1440) (format "%dd" (/ minutes 1440)))
+            ((>= minutes 60) (format "%dh" (/ minutes 60)))
+            ((>= minutes 1) (format "%dm" minutes))
+            (t "<1m"))))
+
+  (defun my/elfeed-search-print (entry)
+    "Print ENTRY to the buffer."
+    (cl-flet ((column (text min max)
+                (elfeed-format-column
+                 (truncate-string-to-width text max nil nil "…")
+                 (elfeed-clamp min (string-width text) max)
+                 :left))
+              (number (key) (or (elfeed-meta entry key) 0)))
+      (let* ((title (or (elfeed-meta entry :title) (elfeed-entry-title entry) ""))
+             (feed (elfeed-entry-feed entry))
+             (feed-title (or (and feed (or (elfeed-meta feed :title) (elfeed-feed-title feed)))
+                             ""))
+             (papers (string= feed-title "Papers"))
+             (points (elfeed-meta entry :points))
+             (comments (elfeed-meta entry :comments))
+             (authors (mapconcat (lambda (author) (or (plist-get author :name) ""))
+                                 (elfeed-meta entry :authors) ", "))
+             (metadata
+              (cond
+               ((and points comments) (format "%4d  %4d 󰻞  " points comments))
+               (points (format "%4d   " points))
+               (comments (format "%4d 󰻞  " comments))
+               (papers (format "%3d (%d) 󰄠 %3d 󰄝  " (number :citations_num)
+                               (number :influential_citations_num) (number :references_num)))
+               (t "")))
+             (tags (format "(%s)" (mapconcat #'symbol-name (elfeed-entry-tags entry) ","))))
+        (insert (propertize (column (my/elfeed-relative-time
+                                     (float-time (elfeed-entry-date entry)))
+                                    3 3)
+                            'face 'elfeed-search-date-face)
+                " "
+                (column metadata 18 18))
+        (unless papers
+          (insert (propertize (column feed-title 16 20) 'face 'elfeed-search-feed-face) " "
+                  (propertize (column tags 18 30) 'face 'elfeed-search-tag-face) " "))
+        (let ((width (elfeed-clamp elfeed-search-title-min-width
+                                   (- (window-width) 10 elfeed-search-trailing-width)
+                                   150)))
+          (insert (propertize (elfeed-format-column
+                               (truncate-string-to-width title 150 nil nil "…") width :left)
+                              'face (elfeed-search--faces (elfeed-entry-tags entry))
+                              'kbd-help title)
+                  "  "
+                  (propertize (column authors 16 79)
+                              'face 'my/elfeed-search-authors-face 'kbd-help authors))))))
+
+  (defun my/elfeed-sort (a b)
+    "Sort entries A and B on feed title, and then newest first."
+    (let ((title-a (or (elfeed-feed-title (elfeed-entry-feed a)) ""))
+          (title-b (or (elfeed-feed-title (elfeed-entry-feed b)) "")))
+      (if (string= title-a title-b)
+          (> (elfeed-entry-date a) (elfeed-entry-date b))
+        (string< title-a title-b))))
+  :init
+  (custom-set-faces
+   '(elfeed-search-date-face ((t (:foreground "blue1")))))
+  :config
+  (setq elfeed-search-print-entry-function #'my/elfeed-search-print)
+  (add-hook 'elfeed-new-entry-hook #'my/elfeed-parse-metadata)
+  (evil-collection-define-key 'normal 'elfeed-search-mode-map
+    (kbd "r") #'elfeed-search-clear-filter
+    (kbd "C") #'my/elfeed-entry-capture-show
+    (kbd "o") #'elfeed-search-browse-url
+    (kbd "A") #'my/elfeed-search-untag-unread-all-no-confirm
+    (kbd "q") #'save-buffers-kill-terminal
+    (kbd "gj") #'elfeed-goodies/split-show-next
+    (kbd "gk") #'elfeed-goodies/split-show-prev
+    (kbd "M-n") #'scroll-other-window
+    (kbd "M-p") #'scroll-other-window-down))
+
+;; The feeds are listed in an Org file
+(use-package elfeed-org
+  :after elfeed
+  :demand t
+  :custom (rmh-elfeed-org-files (list (concat my/notes-dir "feeds.org")))
+  :config (elfeed-org))
+
+;; Show entries in a pane below the list
+(use-package elfeed-goodies
+  :after elfeed
+  :demand t
+  :custom
+  (elfeed-goodies/entry-pane-position 'bottom)
+  (elfeed-goodies/switch-to-entry nil)
+  (elfeed-goodies/feed-source-column-width 50)
+  (elfeed-goodies/tag-column-width 50)
+  (elfeed-show-entry-switch #'elfeed-goodies/switch-pane)
+  (elfeed-show-entry-delete #'elfeed-goodies/delete-pane))
+;; }}}
+
 ;;; Menus {{{
 (use-package which-key
   :ensure nil
@@ -4315,7 +4542,6 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" '" vertico-repeat "resume last search" :column " general")
   (" H" help-hydra/body "help")
   (" x" my/scratch-buffer-other "scratch")
-  (" h" evil-ex-nohighlight "highlight")
   (" o" indirect-open-hydra/body "indirect open")
   (" f" find-hydra/body "find")
   (" e" toggle-plugins/body "toggle plugins")
@@ -4562,232 +4788,6 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   ("-" text-scale-decrease)
   ("q" nil :color blue))
 ;; }}}
-;; }}}
-
-;;; Programming {{{
-(use-package lsp-mode
-  :commands (lsp lsp-deferred)
-  :custom
-  (lsp-keymap-prefix "C-c l")
-  (lsp-auto-guess-root t)
-  (lsp-completion-provider :none)       ; Corfu does it
-  (lsp-enable-on-type-formatting nil)
-  (lsp-enable-folding nil)
-  (lsp-signature-auto-activate nil)
-  (lsp-headerline-breadcrumb-enable nil)
-  :preface
-  (defun my/lsp-corfu-setup ()
-    (setq-local completion-styles '(orderless)
-                completion-category-defaults nil))
-
-  ;; emacs-lsp-booster: https://github.com/blahgeek/emacs-lsp-booster
-  ;; It needs LSP_USE_PLISTS, which early-init.el sets.
-  (defun my/lsp-booster--advice-json-parse (old-fn &rest args)
-    "Read bytecode if present at point, else call OLD-FN with ARGS."
-    (or
-     (when (equal (following-char) ?#)
-       (let ((bytecode (read (current-buffer))))
-         (when (byte-code-function-p bytecode)
-           (funcall bytecode))))
-     (apply old-fn args)))
-
-  (defun my/lsp-booster--advice-final-command (old-fn cmd &optional test?)
-    "Prepend emacs-lsp-booster command to lsp CMD."
-    (let ((orig-result (funcall old-fn cmd test?)))
-      (if (and (not test?)                             ;; for check lsp-server-present?
-               (not (file-remote-p default-directory)) ;; see lsp-resolve-final-command, it would add extra shell wrapper
-               lsp-use-plists
-               (not (functionp 'json-rpc-connection))  ;; native json-rpc
-               (executable-find "emacs-lsp-booster"))
-          (progn
-            (when-let* ((command-from-exec-path (executable-find (car orig-result))))  ;; resolve command from exec-path (in case not found in $PATH)
-              (setcar orig-result command-from-exec-path))
-            (message "Using emacs-lsp-booster for %s!" orig-result)
-            (cons "emacs-lsp-booster" orig-result))
-        orig-result)))
-  :hook ((lsp-mode . my/lsp-corfu-setup)
-         (lsp-mode . lsp-enable-which-key-integration))
-  :config
-  (advice-add (if (fboundp 'json-parse-buffer) 'json-parse-buffer 'json-read)
-              :around #'my/lsp-booster--advice-json-parse)
-  (advice-add 'lsp-resolve-final-command
-              :around #'my/lsp-booster--advice-final-command))
-
-(use-package lsp-ui
-  :commands lsp-ui-mode)
-
-(use-package lsp-pyright
-  :custom (lsp-pyright-diagnostic-mode "workspace")
-  :preface
-  (defun my/lsp-python ()
-    (require 'lsp-pyright)
-    (lsp-deferred))
-  :hook (python-ts-mode . my/lsp-python))
-
-;; Emacs 31 offers to install the tree-sitter grammar when it is missing
-(use-package python
-  :ensure nil
-  :defer t
-  :init (add-to-list 'major-mode-remap-alist '(python-mode . python-ts-mode)))
-;; }}}
-
-;;; Elfeed {{{
-(use-package elfeed
-  :commands elfeed
-  :custom
-  (elfeed-search-title-max-width 80)
-  (elfeed-search-remain-on-entry t)
-  (elfeed-search-face-alist '((unread elfeed-search-unread-title-face)
-                              (self_host elfeed-test)))
-  (elfeed-search-sort-function #'my/elfeed-sort)
-  :preface
-  (defface my/elfeed-search-authors-face
-    '((t :foreground "gold4"))
-    "Face for the authors in the search buffer."
-    :group 'elfeed)
-
-  (defun my/elfeed--number-in (regexp text)
-    "Return the number matched by group 1 of REGEXP in TEXT, or nil."
-    (when (and text (string-match regexp text))
-      (string-to-number (match-string 1 text))))
-
-  (defun my/elfeed-parse-metadata (entry)
-    "Store the points, comments and citations mentioned in ENTRY."
-    (let* ((feed (elfeed-entry-feed entry))
-           (url (or (elfeed-feed-url feed) ""))
-           (title (or (elfeed-feed-title feed) ""))
-           (content (elfeed-deref (elfeed-entry-content entry))))
-      (pcase-dolist
-          (`(,key . ,regexp)
-           (cond
-            ((string= url "https://hnrss.org/frontpage")
-             '((:points . "Points: \\([0-9]+\\)")
-               (:comments . "# Comments: \\([0-9]+\\)")))
-            ((string-match-p "lemmy" url)
-             '((:points . "\\([0-9]+\\) points")
-               (:comments . "\\([0-9]+\\) comments")))
-            ((string-match-p "Semantic Scholar Query" title)
-             '((:citations_num . "<b># Citations:</b> \\([0-9]+\\)")
-               (:influential_citations_num . "<b># Influential Citations:</b> \\([0-9]+\\)")
-               (:references_num . "<b># References:</b> \\([0-9]+\\)")))))
-        (when-let* ((number (my/elfeed--number-in regexp content)))
-          (elfeed-meta--put entry key number)))))
-
-  (defun my/elfeed-entry-capture-show ()
-    "Capture the selected entry in Org, and show it."
-    (interactive)
-    (let ((entry (elfeed-search-selected :single)))
-      (start-process-shell-command
-       "org_capture" nil
-       (format "org_capture %s %s"
-               (shell-quote-argument (elfeed-entry-link entry))
-               (shell-quote-argument (elfeed-entry-title entry))))
-      (elfeed-search-show-entry entry)))
-
-  (defun my/elfeed-search-untag-unread-all-no-confirm ()
-    "Untag `unread' from all entries in the list, like C-u, without confirmation."
-    (interactive)
-    (let ((current-prefix-arg '(4)))
-      (cl-letf (((symbol-function 'y-or-n-p) (lambda (&rest _) t))
-                ((symbol-function 'yes-or-no-p) (lambda (&rest _) t)))
-        (elfeed-search-untag-unread))))
-
-  (defun my/elfeed-relative-time (timestamp)
-    "Format TIMESTAMP as the time since then, like 3d, 5h or 12m."
-    (let ((minutes (/ (- (float-time) timestamp) 60)))
-      (cond ((>= minutes 1440) (format "%dd" (/ minutes 1440)))
-            ((>= minutes 60) (format "%dh" (/ minutes 60)))
-            ((>= minutes 1) (format "%dm" minutes))
-            (t "<1m"))))
-
-  (defun my/elfeed-search-print (entry)
-    "Print ENTRY to the buffer."
-    (cl-flet ((column (text min max)
-                (elfeed-format-column
-                 (truncate-string-to-width text max nil nil "…")
-                 (elfeed-clamp min (string-width text) max)
-                 :left))
-              (number (key) (or (elfeed-meta entry key) 0)))
-      (let* ((title (or (elfeed-meta entry :title) (elfeed-entry-title entry) ""))
-             (feed (elfeed-entry-feed entry))
-             (feed-title (or (and feed (or (elfeed-meta feed :title) (elfeed-feed-title feed)))
-                             ""))
-             (papers (string= feed-title "Papers"))
-             (points (elfeed-meta entry :points))
-             (comments (elfeed-meta entry :comments))
-             (authors (mapconcat (lambda (author) (or (plist-get author :name) ""))
-                                 (elfeed-meta entry :authors) ", "))
-             (metadata
-              (cond
-               ((and points comments) (format "%4d  %4d 󰻞  " points comments))
-               (points (format "%4d   " points))
-               (comments (format "%4d 󰻞  " comments))
-               (papers (format "%3d (%d) 󰄠 %3d 󰄝  " (number :citations_num)
-                               (number :influential_citations_num) (number :references_num)))
-               (t "")))
-             (tags (format "(%s)" (mapconcat #'symbol-name (elfeed-entry-tags entry) ","))))
-        (insert (propertize (column (my/elfeed-relative-time
-                                     (float-time (elfeed-entry-date entry)))
-                                    3 3)
-                            'face 'elfeed-search-date-face)
-                " "
-                (column metadata 18 18))
-        (unless papers
-          (insert (propertize (column feed-title 16 20) 'face 'elfeed-search-feed-face) " "
-                  (propertize (column tags 18 30) 'face 'elfeed-search-tag-face) " "))
-        (let ((width (elfeed-clamp elfeed-search-title-min-width
-                                   (- (window-width) 10 elfeed-search-trailing-width)
-                                   150)))
-          (insert (propertize (elfeed-format-column
-                               (truncate-string-to-width title 150 nil nil "…") width :left)
-                              'face (elfeed-search--faces (elfeed-entry-tags entry))
-                              'kbd-help title)
-                  "  "
-                  (propertize (column authors 16 79)
-                              'face 'my/elfeed-search-authors-face 'kbd-help authors))))))
-
-  (defun my/elfeed-sort (a b)
-    "Sort entries A and B on feed title, and then newest first."
-    (let ((title-a (or (elfeed-feed-title (elfeed-entry-feed a)) ""))
-          (title-b (or (elfeed-feed-title (elfeed-entry-feed b)) "")))
-      (if (string= title-a title-b)
-          (> (elfeed-entry-date a) (elfeed-entry-date b))
-        (string< title-a title-b))))
-  :init
-  (custom-set-faces
-   '(elfeed-search-date-face ((t (:foreground "blue1")))))
-  :config
-  (setq elfeed-search-print-entry-function #'my/elfeed-search-print)
-  (add-hook 'elfeed-new-entry-hook #'my/elfeed-parse-metadata)
-  (evil-collection-define-key 'normal 'elfeed-search-mode-map
-    (kbd "r") #'elfeed-search-clear-filter
-    (kbd "C") #'my/elfeed-entry-capture-show
-    (kbd "o") #'elfeed-search-browse-url
-    (kbd "A") #'my/elfeed-search-untag-unread-all-no-confirm
-    (kbd "q") #'save-buffers-kill-terminal
-    (kbd "gj") #'elfeed-goodies/split-show-next
-    (kbd "gk") #'elfeed-goodies/split-show-prev
-    (kbd "M-n") #'scroll-other-window
-    (kbd "M-p") #'scroll-other-window-down))
-
-;; The feeds are listed in an Org file
-(use-package elfeed-org
-  :after elfeed
-  :demand t
-  :custom (rmh-elfeed-org-files (list (concat my/notes-dir "feeds.org")))
-  :config (elfeed-org))
-
-;; Show entries in a pane below the list
-(use-package elfeed-goodies
-  :after elfeed
-  :demand t
-  :custom
-  (elfeed-goodies/entry-pane-position 'bottom)
-  (elfeed-goodies/switch-to-entry nil)
-  (elfeed-goodies/feed-source-column-width 50)
-  (elfeed-goodies/tag-column-width 50)
-  (elfeed-show-entry-switch #'elfeed-goodies/switch-pane)
-  (elfeed-show-entry-delete #'elfeed-goodies/delete-pane))
 ;; }}}
 
 ;;; init.el ends here
