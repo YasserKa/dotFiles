@@ -1917,7 +1917,7 @@ Delete leftover previews from half-edited links inside the span."
 ;; C-v, C-x and M-v open a Consult candidate in a split or frame
 (use-package my-open-elsewhere
   :ensure nil
-  :after (org consult)
+  :after (consult)
   :config
   (dolist (cmd '(my/org-backlinks
                  my/org-forward-links
@@ -3481,7 +3481,8 @@ with ::#custom-id they become [[#custom-id][Heading]]."
   (with-eval-after-load 'embark-org
     (keymap-set embark-org-heading-map "j" #'my/embark-org-insert-link)
     (keymap-set embark-org-heading-map "J" #'my/embark-org-insert-custom-id-link)
-    (keymap-set embark-org-heading-map "c" #'org-clock-in))
+    (keymap-set embark-org-heading-map "c" #'org-clock-in)
+    (keymap-set embark-org-link-map "y" #'embark-org-copy-link-target))
   (with-eval-after-load 'embark-consult
     (setf (alist-get 'consult-grep embark-keymap-alist)
           (cons 'my/embark-grep-heading-map
