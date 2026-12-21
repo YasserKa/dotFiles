@@ -49,8 +49,9 @@
 ;; Don't render cursors in unfocused windows.
 (setq-default cursor-in-non-selected-windows nil)
 
-;; Read LSP output in bigger chunks. 1 MB is the usual Linux pipe limit
-;; (see /proc/sys/fs/pipe-max-size).
+;; Read LSP output in bigger chunks. Emacs also enlarges the pipe to this
+;; size, which fails above /proc/sys/fs/pipe-max-size (1 MB by default) and
+;; leaves the 64 KB default, so don't go higher.
 (setq read-process-output-max (* 1024 1024))
 ;; }}}
 

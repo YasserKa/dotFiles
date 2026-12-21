@@ -105,15 +105,35 @@
 ;; Point goes to the last place where it was last
 (use-package saveplace
   :ensure nil
-  :config (save-place-mode 1))
+  :preface
+  (defun my/save-place-recenter (&rest _)
+    "Center the restored position in the window, if the buffer is shown."
+    (when buffer-file-name (ignore-errors (recenter))))
+  :config
+  (save-place-mode 1)
+  (advice-add 'save-place-find-file-hook :after #'my/save-place-recenter))
 
-;; Save minibuffer history
+;; Save minibuffer history, searches and the kill ring
 (use-package savehist
   :ensure nil
   :custom
   (history-length 1000)
   (history-delete-duplicates t)
-  :config (savehist-mode 1))
+  (savehist-additional-variables '(search-ring regexp-search-ring kill-ring))
+  :preface
+  (defun my/savehist-clean-kill-ring ()
+    "Keep only plain text in the kill ring, so savehist can write it."
+    (setq kill-ring (mapcar #'substring-no-properties
+                            (seq-filter #'stringp kill-ring))))
+  :config
+  ;; Not :hook, which would also delay loading savehist until the hook runs.
+  (add-hook 'savehist-save-hook #'my/savehist-clean-kill-ring)
+  (savehist-mode 1))
+
+;; Make files that start with #! executable when saving them
+(use-package executable
+  :ensure nil
+  :hook (after-save . executable-make-buffer-file-executable-if-script-p))
 ;; }}}
 
 ;;;; Behaviour {{{
@@ -121,6 +141,7 @@
   :ensure nil
   :custom
   (use-short-answers t)                 ; y/n instead of yes/no
+  (kill-do-not-save-duplicates t)       ; no repeated entries in the kill ring
   (confirm-kill-processes nil)
   (inhibit-startup-screen t)
   (server-client-instructions nil)      ; no "type C-x 5 0" message in emacsclient
@@ -169,14 +190,14 @@
 ;; Better help
 (use-package helpful
   :defer t
-  :config
-  ;; Improve embark's help
+  :init
+  ;; Improve embark's help. In :init, so the keys work before helpful loads:
+  ;; the helpful commands are autoloaded.
   (with-eval-after-load 'embark
     (keymap-set embark-symbol-map   "h" #'helpful-symbol)
     (keymap-set embark-variable-map "h" #'helpful-variable)
     (keymap-set embark-function-map "h" #'helpful-callable)
-    (keymap-set embark-command-map  "h" #'helpful-command))
-  )
+    (keymap-set embark-command-map  "h" #'helpful-command)))
 
 ;; Open some file types in external programs
 (use-package openwith
@@ -457,6 +478,7 @@ On an Org list item, paste as a new item."
   (scroll-conservatively 5)             ; a few lines at a time
   (split-width-threshold 80)
   (split-window-preferred-direction 'horizontal) ; side by side (Emacs 31)
+  (window-combination-resize t)         ; splitting shares space with all windows
   :config
   ;; The bars are turned off in early-init.el, before the first frame.
   (tooltip-mode 0)
@@ -698,6 +720,11 @@ On an Org list item, paste as a new item."
 ;; }}}
 
 ;;; Editing {{{
+;; M-x re-builder: write regexps as in a string, like in code
+(use-package re-builder
+  :ensure nil
+  :custom (reb-re-syntax 'string))
+
 (use-package emacs
   :ensure nil
   :custom
