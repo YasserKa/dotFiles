@@ -814,6 +814,23 @@ fi
 
 virt-manager() { [[ -n "${WAYLAND_DISPLAY}" ]] && GDK_BACKEND=x11 command virt-manager; }
 
+man() {
+  if [ $# -eq 0 ] || [ ! -t 1 ]; then
+    command man "$@"
+    return
+  fi
+  emacsclient --socket-name="$EMACS_MAN_SOCKET" -t -e "(man \"$*\")"
+}
+
+# Emacs pipe
+ep() {
+  local tmp
+  tmp=$(mktemp) || return
+	trap 'rm -f "$tmp"' RETURN
+  cat >> "$tmp"
+  emacsclient --socket-name="$EMACS_DEFAULT_SOCKET" -t -e "(my/view-pipe \"$tmp\")"
+}
+
 # scratch_app <mark> <app_id/class regex> <command> [args...]
 #   first call: launch, hide the main window in the scratchpad
 #   later calls: pull it back out onto the current workspace

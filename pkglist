@@ -220,7 +220,6 @@ newsboat # An RSS/Atom feed reader for text terminals
 # # TUIR dependency
 # python-kitchen # Useful snippets of python code
 
-vimpager-git # A vim-based script to use as a PAGER - git checkout
 mpv # a free, open source, and cross-platform media player
 shotcut # Video Editor
 obs-studio # Recording

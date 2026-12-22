@@ -149,7 +149,6 @@
   ;; https://protesilaos.com/codelog/2024-11-28-basic-emacs-configuration/
   (defun my/keyboard-quit-dwim ()
     "Do-What-I-Mean behaviour for a general `keyboard-quit'.
-
 The generic `keyboard-quit' does not do the expected thing when
 the minibuffer is open.  Whereas we want it to close the
 minibuffer, even without explicitly focusing it.
@@ -224,6 +223,78 @@ The DWIM behaviour of this command is as follows:
     (keymap-set embark-variable-map "h" #'helpful-variable)
     (keymap-set embark-function-map "h" #'helpful-callable)
     (keymap-set embark-command-map  "h" #'helpful-command)))
+
+;; Man pages. The "man" daemon is only for reading them.
+(use-package man
+  :ensure nil
+  :defer t
+  :custom
+  (Man-width-max nil)                   ; as wide as the window
+  (Man-width nil)
+  (Man-notify-method 'bully)            ; the man page takes over the frame
+  :preface
+  (defun my/redraw-echo-area ()
+    "Repaint stale cells in the echo area."
+    (let ((message-log-max nil))
+      (message "%s" (propertize (make-string (1- (frame-width)) ?\s)
+                                'face 'bold))
+      (redisplay t)
+      (message nil)))
+
+  (defun my/man-redraw ()
+    "Repaint the echo area shortly after a man page is formatted."
+    (run-at-time 0.05 nil #'my/redraw-echo-area))
+
+  (defun my/man-quit ()
+    "Close the terminal client frame, or just quit the window in the GUI."
+    (interactive)
+    (if (and (frame-parameter nil 'client)
+             (not (display-graphic-p)))
+        (save-buffers-kill-terminal)
+      (quit-window)))
+
+  (defun my/man-evil-keys (mode &rest _)
+    "Bind q to `my/man-quit' once evil-collection has set up MODE."
+    (when (eq mode 'man)
+      (evil-define-key '(normal motion) Man-mode-map "q" #'my/man-quit)))
+  :init
+  ;; evil-collection binds q after this block's :config would run, so
+  ;; override it from evil-collection's own hook instead.
+  (add-hook 'evil-collection-setup-hook #'my/man-evil-keys)
+  :config
+  (when (equal (daemonp) "man")
+    (add-hook 'Man-cooked-hook #'my/man-redraw))
+  (keymap-set Man-mode-map "q" #'my/man-quit))   ; in Emacs state
+
+;; Read piped text in a terminal frame: ep() in the shell runs
+;; `my/view-pipe'. q closes the frame.
+(use-package emacs
+  :ensure nil
+  :preface
+  (defun my/pipe-quit ()
+    "Kill the pipe buffer and close the terminal frame."
+    (interactive)
+    (kill-buffer)
+    (save-buffers-kill-terminal))
+
+  (define-derived-mode my/pipe-mode special-mode "Pipe"
+    "Mode for text piped in from the shell."
+    ;; Per buffer: evil-define-key on this map would change the Evil keys of
+    ;; every special-mode buffer, which evil-collection then overrides anyway.
+    (evil-local-set-key 'normal "q" #'my/pipe-quit)
+    (evil-local-set-key 'motion "q" #'my/pipe-quit))
+
+  (defun my/view-pipe (file)
+    "Show FILE, with its ANSI colours, in a new read-only buffer."
+    (require 'ansi-color)               ; its functions aren't autoloaded
+    (switch-to-buffer (generate-new-buffer "*pipe*"))
+    (insert-file-contents file)
+    (ansi-color-apply-on-region (point-min) (point-max))
+    (goto-char (point-min))
+    (my/pipe-mode)
+    (run-at-time 0.05 nil #'my/redraw-echo-area)) ; in the man block
+  :config
+  (keymap-set my/pipe-mode-map "q" #'my/pipe-quit))   ; in Emacs state
 
 ;; Open some file types in external programs
 (use-package openwith
@@ -566,7 +637,9 @@ On an Org list item, paste as a new item."
           (bg-prose-code bg-dim)
           (fg-prose-verbatim green-cooler)
           (bg-prose-verbatim bg-dim)))
-  (load-theme 'modus-operandi-tinted :no-confirm))
+  ;; The "man" daemon, for reading man pages, is dark
+  (load-theme (if (equal (daemonp) "man") 'modus-vivendi-tinted 'modus-operandi-tinted)
+              :no-confirm))
 
 ;; If icons are missing, run M-x nerd-icons-install-fonts once
 (use-package nerd-icons
@@ -622,9 +695,11 @@ On an Org list item, paste as a new item."
   :custom
   (corfu-cycle t)
   (corfu-auto t)
+  (corfu-preview-current nil) ;; Don't preview currently selected candidate
   (corfu-auto-prefix 2)
   (corfu-auto-delay 0.0)
   (corfu-popupinfo-delay '(0.5 . 0.2))
+  (corfu-min-width 20) ;; Popup minimum width
   (corfu-on-exact-match nil)            ; don't auto-expand snippets
   ;; Not in evil's ex prompt, with Vertico, or when typing passwords
   (global-corfu-minibuffer
@@ -645,8 +720,12 @@ On an Org list item, paste as a new item."
               ("C-m" . corfu-insert))
   :config
   (global-corfu-mode 1)
-  (corfu-history-mode 1)
-  (corfu-popupinfo-mode 1))
+  (corfu-popupinfo-mode 1)
+
+  (with-eval-after-load 'savehist
+    (corfu-history-mode 1)
+    (add-to-list 'savehist-additional-variables 'corfu-history))
+  )
 
 (use-package nerd-icons-corfu
   :after corfu
@@ -710,7 +789,7 @@ On an Org list item, paste as a new item."
   :custom
   (completion-styles '(orderless substring basic))
   (completion-category-defaults nil)
-  (completion-category-overrides '((file (styles partial-completion)))))
+  (completion-category-overrides nil))
 
 ;; Descriptions next to the candidates
 (use-package marginalia
@@ -1050,7 +1129,7 @@ and (char-before (1- (point))) is the char before it."
   (git-gutter:window-width 1)
   :hook ((prog-mode conf-mode) . git-gutter-mode)
   :commands (git-gutter:previous-hunk git-gutter:next-hunk git-gutter:popup-hunk
-             git-gutter:stage-hunk git-gutter:revert-hunk)
+                                      git-gutter:stage-hunk git-gutter:revert-hunk)
   :init
   (evil-collection-define-key 'normal 'global-map
     (kbd "[g") #'git-gutter:previous-hunk
@@ -1993,17 +2072,17 @@ Delete leftover previews from half-edited links inside the span."
     "Never build the sidecar for minibuffers or buffers without a file."
     (or (minibufferp buf) (not (buffer-file-name buf))))
 
-    (defun my/sidecar-refresh ()
-      (setq my/sidecar--refresh-timer nil)
-      (unless (or (active-minibuffer-window)
-                  (string-match-p "\\*sidecar\\*" (buffer-name)))
-        (universal-sidecar-refresh)))
+  (defun my/sidecar-refresh ()
+    (setq my/sidecar--refresh-timer nil)
+    (unless (or (active-minibuffer-window)
+                (string-match-p "\\*sidecar\\*" (buffer-name)))
+      (universal-sidecar-refresh)))
 
-    (defun my/sidecar-refresh-soon (&rest _)
-      (when (timerp my/sidecar--refresh-timer)
-        (cancel-timer my/sidecar--refresh-timer))
-      (setq my/sidecar--refresh-timer
-            (run-with-timer 0.1 nil #'my/sidecar-refresh)))
+  (defun my/sidecar-refresh-soon (&rest _)
+    (when (timerp my/sidecar--refresh-timer)
+      (cancel-timer my/sidecar--refresh-timer))
+    (setq my/sidecar--refresh-timer
+          (run-with-timer 0.1 nil #'my/sidecar-refresh)))
   :config
   ;; Terminal frames have no window ID, which the sidecar is named after
   (advice-add 'universal-sidecar-refresh :before-while #'my/sidecar-possible-p)
@@ -2470,22 +2549,22 @@ GOTO and KEYS are passed to `org-capture'."
   :ensure nil
   :after org
   :preface
-    (defun my/floating-capture-frame ()
-      "Return a visible frame named \"floating\" on the monitor under the mouse.
+  (defun my/floating-capture-frame ()
+    "Return a visible frame named \"floating\" on the monitor under the mouse.
   Reuses the hidden frame from an earlier capture if there is one."
-      (pcase-let* ((`(,wx ,wy ,ww ,wh) (alist-get 'workarea (my/monitor-at-pointer)))
-                   (width  (floor (* 0.75 ww)))
-                   (height (floor (* 0.5 wh)))
-                   (frame  (or (seq-find (lambda (f) (equal (frame-parameter f 'name) "floating"))
-                                         (frame-list))
-                               (make-frame '((name . "floating")
-                                             (minibuffer . t)
-                                             (visibility . nil))))))
-        (set-frame-size frame width height t)
-        (set-frame-position frame (+ wx (/ (- ww width) 2)) wy)
-        (make-frame-visible frame)
-        (select-frame-set-input-focus frame)
-        frame))
+    (pcase-let* ((`(,wx ,wy ,ww ,wh) (alist-get 'workarea (my/monitor-at-pointer)))
+                 (width  (floor (* 0.75 ww)))
+                 (height (floor (* 0.5 wh)))
+                 (frame  (or (seq-find (lambda (f) (equal (frame-parameter f 'name) "floating"))
+                                       (frame-list))
+                             (make-frame '((name . "floating")
+                                           (minibuffer . t)
+                                           (visibility . nil))))))
+      (set-frame-size frame width height t)
+      (set-frame-position frame (+ wx (/ (- ww width) 2)) wy)
+      (make-frame-visible frame)
+      (select-frame-set-input-focus frame)
+      frame))
 
   (defun my/org-protocol-capture-floating (url)
     "Run org-protocol URL in a floating frame on the monitor under the mouse."
@@ -2883,7 +2962,7 @@ GOTO and KEYS are passed to `org-capture'."
   (org-clock-history-length 20)
   (org-clock-clocktable-default-properties
    '(:maxlevel 2 :narrow 40! :link t :sort (5 . ?t) :fileskip0 t :stepskip0 t
-     :scope agenda :block today :properties ("Effort")))
+               :scope agenda :block today :properties ("Effort")))
   :preface
   (defvar my/org-clock-status-file "/tmp/org_current_task"
     "Describes the running clock, for the status bar.")
@@ -4191,7 +4270,7 @@ PROPS, such as :height and :v-adjust, are passed to `nerd-icons-faicon'."
 (use-package org-transclusion
   :after org
   :commands (org-transclusion-add org-transclusion-add-all org-transclusion-remove
-             org-transclusion-remove-all)
+                                  org-transclusion-remove-all)
   :custom (org-transclusion-exclude-elements '(property-drawer planning))
   :preface
   (defun my/maybe-enable-org-transclusion ()

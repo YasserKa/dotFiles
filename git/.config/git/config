@@ -74,7 +74,7 @@
 
     squash-last = "!MESSAGE=$(git show -s --format=%s) && git reset --soft HEAD~2 && git commit -m \"$MESSAGE\""
 
-    # Don't use vimpager
+    # Don't use system's pager
     d = "!PAGER=less && git diff"
     # Search commits
     se = "!git rev-list --all | xargs git grep -F"

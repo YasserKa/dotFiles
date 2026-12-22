@@ -16,17 +16,14 @@ export BROWSER=qutebrowser
 export TERMINAL=kitty
 export DIFFPROG=vimdiff
 export PAGER=less
-# Vimpager for man pager
-export MANOPT=-Pvimpager
 export MYVIMRC="$HOME/.config/nvim/lua/plugins/user.lua"
 
 # Disable groff/grotty SGR color+OSC8 hyperlink escapes in man pages.
-# Needed because vimpager/nvim (AnsiEsc plugin) and `most` don't
-# handle OSC 8 hyperlinks (used in coreutils man page cross-refs),
-# causing garbled ]8;;URL...]8;; text. Revisit if switching to a
-# pager with real OSC 8 support (less 581+) or if AnsiEsc gets fixed
-# for the E519 nvim 'highlight' option bug.
-export GROFF_NO_SGR=1
+# Needed because nvim (AnsiEsc plugin) and `most` don't handle OSC 8 hyperlinks
+# (used in coreutils man page cross-refs), causing garbled ]8;;URL...]8;; text.
+# Revisit if switching to a pager with real OSC 8 support (less 581+) or if
+# AnsiEsc gets fixed for the E519 nvim 'highlight' option bug. export
+# GROFF_NO_SGR=1
 
 export DOTFILES_DIR="$HOME/.dotfiles"
 export EDITOR_GUI=nvim-qt
@@ -41,7 +38,6 @@ export XAUTHORITY="$HOME"/.Xauthority
 
 # https://wiki.archlinux.org/title/XDG_Base_Directory
 export GTK2_RC_FILES="$XDG_CONFIG_HOME/gtk-2.0/gtkrc-2.0"
-export VIMPAGER_RC="$XDG_CONFIG_HOME/vimpagerrc"
 export JUPYTER_CONFIG_DIR="$XDG_CONFIG_HOME/jupyter"
 export INPUTRC="$XDG_CONFIG_HOME/readline/inputrc"
 export ZDOTDIR="$XDG_CONFIG_HOME/zsh"
@@ -98,6 +94,7 @@ export USE_EMOJI=0
 
 export EMACS_DEFAULT_SOCKET="default"
 export EMACS_ORG_SOCKET="org"
+export EMACS_MAN_SOCKET="man"
 
 SERVER="WAYLAND"
 
