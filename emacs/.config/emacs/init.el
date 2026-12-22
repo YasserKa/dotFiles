@@ -145,6 +145,13 @@
   (add-to-list 'recentf-exclude (regexp-quote (expand-file-name no-littering-var-directory)))
   (add-to-list 'recentf-exclude (regexp-quote (expand-file-name no-littering-etc-directory)))
   (recentf-mode 1))
+
+;; Edit files as root, through TRAMP's sudo method
+(use-package sudo-edit
+  :defer t
+  :config
+  ;; Mark buffers edited as root in their header line
+  (sudo-edit-indicator-mode 1))
 ;; }}}
 
 ;;;; Behaviour {{{
@@ -4770,6 +4777,8 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" b" consult-buffer "Buffer")
   (" f" consult-find "File")
   (" r" recentf-open "Recent file")
+  (" s" sudo-edit "This file as root")
+  (" S" sudo-edit-find-file "File as root")
   (" t" consult-line "Text in buffer")
   (" T" consult-ripgrep "Text in directory"))
 
