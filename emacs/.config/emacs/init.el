@@ -4804,8 +4804,8 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" e" toggle-plugins/body "toggle plugins")
   (" g" git-hydra/body "git")
   ;; Exit Emacs (1 window) or window (>1 window)
-  (" q" my/save-and-close "Save and close window, or Emacs")
-  (" Q" evil-quit-all "Exit Emacs")
+  (" q" evil-quit-all "Exit Emacs")
+  (" Q" my/save-and-close "Save and close window, or Emacs")
   (" w" my/save-quietly "Save buffer")
   ("ss" my/reload-init "source rc"))
 
