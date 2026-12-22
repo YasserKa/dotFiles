@@ -559,15 +559,41 @@ On an Org list item, paste as a new item."
   (define-key evil-normal-state-map (kbd "g -") #'evil-numbers/dec-at-pt)
   )
 
+;; Fold between the triple-brace markers, with nesting
+(use-package origami
+  :ensure (:host github :repo "elp-revive/origami.el")
+  :preface
+  (defun my/origami-marker-mode ()
+    "Fold only on triple-brace markers, with nesting."
+    (setq-local origami-fold-style 'triple-braces)
+    (origami-mode 1))
+
+  (defun my/origami-pos ()
+    "Position identifying the fold for the current line."
+    (save-excursion
+      (beginning-of-line)
+      (search-forward (make-string 3 ?{) (line-end-position) t)
+      (point)))
+  :hook (prog-mode . my/origami-marker-mode)
+  :config
+  (evil-define-key '(normal motion) origami-mode-map
+    "zj" #'origami-forward-fold
+    "zk" #'origami-previous-fold)
+  ;; Make Evil's fold commands (za, zo, zc, zR, zM...) use origami
+  (push `((origami-mode)
+          :open-all  ,(lambda () (origami-open-all-nodes (current-buffer)))
+          :close-all ,(lambda () (origami-close-all-nodes (current-buffer)))
+          :toggle    ,(lambda () (origami-toggle-node (current-buffer) (my/origami-pos)))
+          :open      ,(lambda () (origami-open-node (current-buffer) (my/origami-pos)))
+          :open-rec  ,(lambda () (origami-open-node-recursively (current-buffer) (my/origami-pos)))
+          :close     ,(lambda () (origami-close-node (current-buffer) (my/origami-pos))))
+        evil-fold-list))
+
 (use-package expand-region
   :config
   (evil-define-key '(normal visual) 'global
     (kbd "+") #'er/expand-region
     (kbd "_") #'er/contract-region))
-
-;; Fold between the triple-brace markers
-(use-package evil-vimish-fold
-  :hook (prog-mode . evil-vimish-fold-mode))
 
 ;; Undo tree. h/l and j/k move, m marks, d diffs, RET accepts, q goes back.
 (use-package vundo
@@ -684,7 +710,10 @@ On an Org list item, paste as a new item."
 ;;;; Buffer contents {{{
 (use-package display-line-numbers
   :ensure nil
-  :custom (display-line-numbers-type 'relative)
+  :custom
+  (display-line-numbers-type 'relative)
+  (display-line-numbers-width-start t)  ; size the column from the file's total lines
+  (display-line-numbers-grow-only t)    ; never shrink it afterwards
   :hook ((text-mode prog-mode conf-mode) . display-line-numbers-mode))
 
 ;; Highlight current line
@@ -4833,6 +4862,7 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" k" git-gutter:previous-hunk "previous hunk")
   (" j" git-gutter:next-hunk "next hunk")
   (" S" magit-file-stage "stage buffer" :column " buffer")
+  (" d" vc-diff "file diff" :column " buffer")
   (" R" vc-revert "revert file" :column " hunk")
   (" U" magit-file-unstage "unstage buffer")
   (" g" magit-status "status" :column " magit")
