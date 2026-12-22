@@ -2959,7 +2959,7 @@ GOTO and KEYS are passed to `org-capture'."
   (org-clock-persist t)                 ; keep the history when Emacs closes
   (org-clock-in-resume t)               ; resume when clocking into a task with an open clock
   (org-clock-out-remove-zero-time-clocks t)
-  (org-clock-history-length 20)
+  (org-clock-history-length 35)         ; tasks offered by `my/consult-clock-in'
   (org-clock-clocktable-default-properties
    '(:maxlevel 2 :narrow 40! :link t :sort (5 . ?t) :fileskip0 t :stepskip0 t
                :scope agenda :block today :properties ("Effort")))
@@ -3089,6 +3089,69 @@ see how ARG affects this command."
         (org-fold-reveal)
         (org-fold-show-entry)
         (org-fold-show-children))))
+
+  ;; Pick a recently clocked task with consult and clock in, or jump to it
+  (defvar my/consult-clock--jump nil
+    "Non-nil when `my/consult-clock-in' should visit the task instead.")
+  (defvar my/consult-clock-history nil
+    "Minibuffer history of `my/consult-clock-in'.")
+
+  (defun my/consult-clock-jump-instead ()
+    "Exit the minibuffer and visit the selected task instead of clocking in."
+    (interactive)
+    (setq my/consult-clock--jump t)
+    (call-interactively (key-binding (kbd "RET"))))
+
+  (defvar-keymap my/consult-clock-map
+    "M-j" #'my/consult-clock-jump-instead)
+
+  (defun my/consult-clock--candidates ()
+    "Return recently clocked tasks, most recent first."
+    (let ((idx -1))
+      (delq nil
+            (mapcar
+             (lambda (m)
+               (when (and (markerp m) (buffer-live-p (marker-buffer m)))
+                 (org-with-point-at m
+                   (when (ignore-errors (org-back-to-heading t))
+                     (let ((s (concat (org-format-outline-path
+                                       (org-get-outline-path t) 200)
+                                      ;; invisible suffix keeps equal names distinct
+                                      (consult--tofu-encode (setq idx (1+ idx))))))
+                       (add-text-properties
+                        0 1 (list 'org-marker (point-marker)
+                                  'my/info (format "%s  %s"
+                                                   (or (org-get-todo-state) "")
+                                                   (buffer-name)))
+                        s)
+                       s)))))
+             org-clock-history))))
+
+  (defun my/consult-clock-in (&optional jump)
+    "Pick a recently clocked task and clock in to it.
+With prefix JUMP, or when exiting with M-j, visit the task instead."
+    (interactive "P")
+    (org-clock-load)                    ; the history, if no Org file is open yet
+    (setq my/consult-clock--jump jump)
+    (when-let* ((marker
+                 (consult--read
+                  (or (my/consult-clock--candidates)
+                      (user-error "No recently clocked tasks"))
+                  :prompt (if jump "Go to task: " "Clock in (M-j to jump): ")
+                  :category 'org-heading
+                  :sort nil
+                  :require-match t
+                  :history '(:input my/consult-clock-history)
+                  :keymap my/consult-clock-map
+                  :annotate (lambda (c)
+                              (consult--annotate-align
+                               c (get-text-property 0 'my/info c)))
+                  :lookup (apply-partially #'consult--lookup-prop 'org-marker)
+                  :state (consult--jump-preview))))
+      (if my/consult-clock--jump
+          (progn (consult--jump marker)
+                 (org-fold-show-context 'link-search))
+        (org-with-point-at marker (org-clock-in)))))
   :hook ((org-clock-in . my/org-clock-write-status)
          (org-clock-in . my/org-clock-save-buffer)
          ((org-clock-out org-clock-cancel) . my/org-clock-remove-status)
@@ -4767,7 +4830,8 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" g" org-clock-goto "goto" :column "")
   (" e" org-set-effort "effort")
   (" m" org-clock-modify-effort-estimate "modify current effort")
-  (" r" org-clock-report "report")
+  (" r" my/consult-clock-in "recent tasks")
+  (" R" org-clock-report "report")
   (" D" org-clock-display "display subtree times")
   (" v" my/org-columns-buffer "column view"))
 
@@ -4855,12 +4919,14 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" f" org-agenda-follow-mode "follow"))
 
 (defhydra agenda-clock-hydra (:exit t :idle 1)
+  (" a" org-retroclock "add")
   (" c" org-agenda-clock-cancel "cancel")
   (" g" org-agenda-clock-goto "goto")
   (" i" org-agenda-clock-in "in")
   (" o" org-agenda-clock-out "out")
   (" v" org-agenda-columns "column view")
-  (" r" org-agenda-clockreport-mode "report"))
+  (" r" my/consult-clock-in "recent tasks")
+  (" R" org-agenda-clockreport-mode "report"))
 
 (defhydra agenda-view-hydra (:exit t :idle 1)
   (" d" org-agenda-day-view "day")
