@@ -1,7 +1,7 @@
 #!/usr/bin/env zsh
 # Emit zsh history, newest first, NUL-separated: num<TAB>date time<TAB>highlighted command
 
-emulate -L zsh
+emulate -L zsh  -o extended_glob
 zmodload zsh/parameter
 builtin fc -p "$HISTFILE" "$HISTSIZE" 0
 
@@ -9,7 +9,7 @@ typeset -A seen
 local num date time cmd
 builtin fc -rli 1 | while read -r num date time _; do
   num=${num%\*}
-  cmd=${history[$num]}
+  cmd=${history[$num]%%[[:space:]]##}
   (( ${+seen[$cmd]} )) && continue
   seen[$cmd]=1
   printf '%s\t%s %s\t%s\0' "$num" "$date" "$time" "$cmd"
