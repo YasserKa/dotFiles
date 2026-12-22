@@ -134,6 +134,17 @@
 (use-package executable
   :ensure nil
   :hook (after-save . executable-make-buffer-file-executable-if-script-p))
+
+;; Remember recently opened files (also listed by consult-buffer)
+(use-package recentf
+  :ensure nil
+  :custom
+  (recentf-max-saved-items 50)
+  :config
+  ;; Leave out the files Emacs keeps for itself
+  (add-to-list 'recentf-exclude (regexp-quote (expand-file-name no-littering-var-directory)))
+  (add-to-list 'recentf-exclude (regexp-quote (expand-file-name no-littering-etc-directory)))
+  (recentf-mode 1))
 ;; }}}
 
 ;;;; Behaviour {{{
@@ -4758,6 +4769,7 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
 (defhydra find-hydra (:exit t :idle 1)
   (" b" consult-buffer "Buffer")
   (" f" consult-find "File")
+  (" r" recentf-open "Recent file")
   (" t" consult-line "Text in buffer")
   (" T" consult-ripgrep "Text in directory"))
 
