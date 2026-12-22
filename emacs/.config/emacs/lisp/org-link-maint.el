@@ -107,11 +107,20 @@ CUSTOM_ID should be [[...::#custom-id]], and a ::#custom-id or
 ::*Heading link to a heading with an ID should be [[id:ID]]."
   :type 'boolean)
 
+(defun org-link-maint--state-file (name old-name)
+  "Where to keep the state file NAME.
+In no-littering's var directory when no-littering is loaded (as
+var/org-link-maint/NAME), else OLD-NAME in `user-emacs-directory'."
+  (if (fboundp 'no-littering-expand-var-file-name)
+      (no-littering-expand-var-file-name (concat "org-link-maint/" name))
+    (locate-user-emacs-file old-name)))
+
 (defcustom org-link-maint-ignore-file
-  (locate-user-emacs-file "org-link-maint-ignore.eld")
+  (org-link-maint--state-file "ignore.eld" "org-link-maint-ignore.eld")
   "File listing link descriptions you chose to keep as they are.
 Each entry is (FILE LINK DESCRIPTION); when the link or its description
-changes, it is checked again."
+changes, it is checked again.  With no-littering loaded first, this is
+var/org-link-maint/ignore.eld."
   :type 'file)
 
 (defface org-link-maint-broken-link
@@ -872,6 +881,7 @@ description NEW-LINK should have (nil if DESC is nil)."
                (entry (list file link desc))
                (entries (hash-table-keys (org-link-maint--ignored))))
     (unless (member entry entries)
+      (make-directory (file-name-directory org-link-maint-ignore-file) t)
       (with-temp-file org-link-maint-ignore-file
         (let ((print-length nil) (print-level nil))
           (pp (cons entry entries) (current-buffer)))))))
@@ -1040,9 +1050,10 @@ nil), KIND ?o (orphan) or ?u (unreachable)."
 ;;;; Cache of scan results
 
 (defcustom org-link-maint-cache-file
-  (locate-user-emacs-file "org-link-maint-cache.eld")
+  (org-link-maint--state-file "cache.eld" "org-link-maint-cache.eld")
   "File holding the results of the last full scan.
-Also keeps the answers of external link checks."
+Also keeps the answers of external link checks.  With no-littering
+loaded first, this is var/org-link-maint/cache.eld."
   :type 'file)
 
 (defvar org-link-maint--cache nil
@@ -1050,6 +1061,7 @@ Also keeps the answers of external link checks."
 
 (defun org-link-maint--cache-write (cache)
   "Write CACHE to `org-link-maint-cache-file' atomically."
+  (make-directory (file-name-directory org-link-maint-cache-file) t)
   (let ((tmp (make-temp-file
               (expand-file-name "org-link-maint-"
                                 (file-name-directory org-link-maint-cache-file)))))
