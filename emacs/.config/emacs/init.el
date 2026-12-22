@@ -839,7 +839,51 @@ On an Org list item, paste as a new item."
 
 (use-package link-hint
   :bind (("C-c l o" . link-hint-open-link)
-         ("C-c l c" . link-hint-copy-link)))
+         ("C-c l O" . link-hint-open-multiple-links)
+         ("C-c l c" . link-hint-copy-link))
+  :preface
+  (defun my/link-hint-find-visible-regions (rbeg rend)
+    "Return a list of visible (BEG . END) regions between RBEG and REND.
+Unlike the original, respect overlays and `buffer-invisibility-spec', so
+links in folded Org headings aren't offered."
+    (let ((pos (max rbeg (point-min)))
+          (end (min rend (point-max)))
+          regions)
+      (while (< pos end)
+        (let ((next (next-single-char-property-change pos 'invisible nil end)))
+          (unless (invisible-p pos)
+            ;; Join with the previous region when they touch, so a link
+            ;; isn't split where the `invisible' value changes but stays visible
+            (if (and regions (= (cdar regions) pos))
+                (setcdr (car regions) next)
+              (push (cons pos next) regions)))
+          (setq pos next)))
+      (nreverse regions)))
+
+  ;; Org citations, like [cite:@key]. link-hint treats them as plain links
+  ;; to "cite:@key", which open nothing, and misses them when point is on
+  ;; the opening bracket (where it always is when the CSL activation shows
+  ;; the formatted citation instead).
+  (defun my/link-hint-org-citation ()
+    "Return the Org citation at point as text, or nil."
+    (when (derived-mode-p 'org-mode)
+      (when-let* ((cite (org-element-lineage (org-element-context) 'citation t)))
+        (string-trim (buffer-substring-no-properties
+                      (org-element-begin cite) (org-element-end cite))))))
+
+  (defun my/link-hint-org-link-at-point (orig)
+    "Like ORIG, but also find an Org citation at point."
+    (or (funcall orig) (my/link-hint-org-citation)))
+
+  (defun my/link-hint-open-org-link (orig uri)
+    "Open citations the Org way, with citar; other links with ORIG and URI."
+    (if (my/link-hint-org-citation)
+        (org-open-at-point)
+      (funcall orig uri)))
+  :config
+  (advice-add 'link-hint--find-visible-regions :override #'my/link-hint-find-visible-regions)
+  (advice-add 'link-hint--org-link-at-point-p :around #'my/link-hint-org-link-at-point)
+  (advice-add 'link-hint--open-org-link :around #'my/link-hint-open-org-link))
 ;; }}}
 
 ;;; Editing {{{
