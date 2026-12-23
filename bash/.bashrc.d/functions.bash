@@ -7,31 +7,19 @@
 # Arguments:
 #   $1 Path to file
 #######################################
-function cd() {
-	while true; do
-		case "$1" in
-			-)
-				builtin cd - && return
-				;;
-			--)
-				shift
-				break
-				;;
-			*)
-				break
-				;;
-		esac
-	done
+cd() {
+	if [ "$1" = "--" ]; then
+		shift
+	fi
 	if [ $# -eq 0 ]; then
-		builtin cd || exit
-	elif [ -d "$1" ]; then
-		# argument is a directory
-		builtin cd "$1" || exit
-	elif [ -e "$1" ]; then
-		# argument is not a directory
-		builtin cd "$(dirname "$1")" || exit
+		builtin cd || return
+	elif [ "$1" = "-" ]; then
+		builtin cd - || return
+	elif [ -e "$1" ] && [ ! -d "$1" ]; then
+		# argument is not a directory: go to its parent
+		builtin cd -- "$(dirname -- "$1")" || return
 	else
-		echo "cd: No such file or directory" >&2
+		builtin cd -- "$1" || return
 	fi
 }
 
