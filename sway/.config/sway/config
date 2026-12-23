@@ -139,6 +139,7 @@ for_window [instance="pinentry-gtk"] floating enable
 
 # Capture a note using org mode
 for_window [title="^org-capture-yeq$"] floating enable, move position center
+for_window [title="^pick-yeq$"] floating enable, move position center
 
 # Make it none at start, so startup programs don't get focused
 exec swaymsg focus_on_window_activation none && sleep 5 && swaymsg focus_on_window_activation smart
@@ -159,11 +160,12 @@ mode "resize" {
 }
 
 # Emacs org clock
-set $clock_mode "clock (I)nfo, (i)n, (o)ut, (d)one, (c)ancel, (t)oggle, (g)o_to, (s)cheduled, (p)olybar"
+set $clock_mode "clock (I)nfo, (i)n, (r)ecent, (o)ut, (d)one, (c)ancel, (t)oggle, (g)o_to, (s)cheduled, (p)olybar"
 bindsym $mod+q mode $clock_mode
 
 mode $clock_mode {
     bindsym i exec $XDG_CONFIG_HOME/emacs/bin/org_clock clock_in; mode "default";
+    bindsym r exec emacsclient --socket-name="$EMACS_ORG_SOCKET" --no-wait --eval '(my/yequake-clock-in)'; mode "default";
     bindsym shift+i exec $XDG_CONFIG_HOME/emacs/bin/org_clock \
         notify_info "NAME_PLACEHOLDER\n[TIME_PLACEHOLDER]"; mode "default";
     bindsym o exec $XDG_CONFIG_HOME/emacs/bin/org_clock clock_out; mode "default";

@@ -2558,8 +2558,58 @@ Skips predicate tokens like todo:..., negated !words, and 1-char tokens."
   (yequake-frames
    '(("org-capture-yeq"
       (buffer-fns . ((lambda () (my/yequake-org-capture-refile nil "d"))))
-      (width . 0.75) (height . 0.5) (alpha . 1.0))))
+      (width . 0.75) (height . 0.5) (alpha . 1.0))
+     ("pick-yeq"
+      (buffer-fns . (my/yequake-pick-buffer))
+      (width . 0.75) (height . 0.75) (alpha . 1.0))))
   :preface
+  (defun my/yequake-pick-buffer ()
+    "Return the empty buffer shown behind the candidates."
+    (with-current-buffer (get-buffer-create " *yequake-pick*")
+      (setq-local mode-line-format nil
+                  cursor-type nil)
+      (current-buffer)))
+
+  (defun my/yequake-pick (command)
+    "Run COMMAND in a drop-down frame, and remove the frame when it is done.
+If COMMAND leaves another buffer in the frame (it jumped somewhere),
+show that place in a normal frame.  Calling this again while the
+frame is open cancels it."
+    (if-let* ((open (alist-get "pick-yeq" (make-frame-names-alist)
+                               nil nil #'string=)))
+        ;; Abort from a timer, so that emacsclient gets its answer first.
+        (if (> (minibuffer-depth) 0)
+            (progn (run-at-time 0 nil #'abort-recursive-edit) nil)
+          (delete-frame open))
+      (let ((origin (selected-frame))
+            (enable-recursive-minibuffers t)
+            frame target)
+        (unwind-protect
+            (progn
+              (my/yequake-toggle-on-pointer-monitor "pick-yeq")
+              (setq frame (selected-frame))
+              (call-interactively command)
+              (when (frame-live-p frame)
+                (with-selected-window (frame-selected-window frame)
+                  (unless (eq (current-buffer) (my/yequake-pick-buffer))
+                    (setq target (point-marker))))))
+          (when (and frame (frame-live-p frame) (not (eq frame origin)))
+            (delete-frame frame)))
+        (when target
+          (select-frame-set-input-focus
+           (or (seq-find (lambda (f) (and (frame-live-p f) (display-graphic-p f)))
+                         (cons origin (frame-list)))
+               (make-frame)))
+          (pop-to-buffer-same-window (marker-buffer target))
+          (goto-char target)
+          (recenter))
+        nil)))
+
+  (defun my/yequake-clock-in ()
+    "Pick a recent task in a drop-down frame and clock in to it."
+    (interactive)
+    (my/yequake-pick #'my/consult-clock-in))
+
   (defun my/yequake-retoggle-unless-refiling (orig-fun &rest args)
     "Call ORIG-FUN with ARGS, but keep the frame open while refiling."
     (unless org-capture-is-refiling
@@ -2612,27 +2662,29 @@ GOTO and KEYS are passed to `org-capture'."
           (car (display-monitor-attributes-list)))))
 
   (defun my/yequake-toggle-on-pointer-monitor (name)
-    "Toggle Yequake frame NAME, sized for the monitor under the mouse."
-    (interactive)
-    (pcase-let* ((m (my/monitor-at-pointer))
-                 (`(,wx ,wy ,ww ,wh) (alist-get 'workarea m))
-                 (width  (floor (* 0.75 ww)))
-                 (height (floor (* 0.5 wh)))
+    "Toggle Yequake frame NAME on the monitor under the mouse.
+Its width and height in `yequake-frames' are used: a float is a
+fraction of that monitor's work area, an integer is pixels."
+    (interactive (list (completing-read "Frame: " yequake-frames nil t)))
+    (pcase-let* ((entry (or (assoc name yequake-frames)
+                            (user-error "No Yequake frame named: %s" name)))
+                 (settings (cdr entry))
+                 (`(,wx ,wy ,ww ,wh)
+                  (alist-get 'workarea (my/monitor-at-pointer)))
+                 (size (lambda (value total)
+                         (if (floatp value) (floor (* value total)) value)))
+                 (width  (funcall size (alist-get 'width settings 0.75) ww))
+                 (height (funcall size (alist-get 'height settings 0.5) wh))
                  (yequake-frames
-                  (mapcar
-                   (lambda (entry)
-                     (if (equal (car entry) name)
-                         (cons (car entry)
-                               (append
-                                `((width . ,width)
-                                  (height . ,height)
-                                  (left . ,(+ wx (/ (- ww width) 2)))
-                                  (top . ,wy))
-                                (seq-remove
-                                 (lambda (c) (memq (car c) '(width height left top)))
-                                 (cdr entry))))
-                       entry))
-                   yequake-frames)))
+                  (cons `(,name
+                          (width . ,width)
+                          (height . ,height)
+                          (left . ,(+ wx (/ (- ww width) 2)))
+                          (top . ,wy)
+                          ,@(seq-remove
+                             (lambda (c) (memq (car-safe c) '(width height left top)))
+                             settings))
+                        (remove entry yequake-frames))))
       (yequake-toggle name))))
 
 ;; Capture from the browser and other programs
