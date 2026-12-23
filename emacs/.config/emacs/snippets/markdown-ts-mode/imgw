@@ -1,0 +1,5 @@
+# -*- mode: snippet -*-
+# name: image with width
+# key: imgw
+# --
+<img src="${1:path}" width="${2:300}" alt="${3:Alt text}">$0

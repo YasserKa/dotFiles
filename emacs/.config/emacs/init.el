@@ -190,15 +190,20 @@ The DWIM behaviour of this command is as follows:
   :bind (("C-x C-b" . ibuffer)
          ("C-g" . my/keyboard-quit-dwim)))
 
-;; In a daemon, don't collect garbage in the middle of a command (agenda, ...)
-(defun my/command-with-high-gc (orig-fn &rest args)
-  "Call ORIG-FN with ARGS without garbage collection."
-  (let ((gc-cons-threshold most-positive-fixnum)
-        (gc-cons-percentage 0.6))
-    (apply orig-fn args)))
+;; Collect garbage when idle, not while typing or running a command.
+;; Replaces the idle timer early-init.el used to start.
+(use-package gcmh
+  :custom
+  (gcmh-idle-delay 'auto)                         ; scaled to how long a GC takes
+  (gcmh-high-cons-threshold (* 64 1024 1024))
+  :config
+  (gcmh-mode 1))
 
-(when (daemonp)
-  (advice-add 'command-execute :around #'my/command-with-high-gc))
+;; Turn off expensive features in files with very long lines (minified
+;; JSON, logs), which can otherwise freeze Emacs
+(use-package so-long
+  :ensure nil
+  :config (global-so-long-mode 1))
 
 ;; Construct unique buffer names for files with same name
 (use-package uniquify
@@ -323,8 +328,7 @@ The DWIM behaviour of this command is as follows:
            "mpv" (file))
           (,(openwith-make-extension-regexp '("pdf" "epub" "djvu"))
            "zathura" (file))
-          (,(openwith-make-extension-regexp '("markdown"))
-           ,(getenv "EDITOR_GUI") (file))))
+          ))
   (openwith-mode 1))
 ;; }}}
 ;; }}}
@@ -1109,6 +1113,14 @@ and (char-before (1- (point))) is the char before it."
 ;; }}}
 
 ;;; Programming {{{
+;; Tree-sitter modes wherever Emacs has one (python-ts-mode, bash-ts-mode,
+;; c-ts-mode...). Installing a grammar needs git and a C compiler.
+(use-package treesit
+  :ensure nil
+  :custom
+  (treesit-auto-install-grammar 'always)  ; fetch missing grammars without asking
+  (treesit-enabled-modes t))              ; use the tree-sitter mode wherever one exists
+
 (use-package lsp-mode
   :commands (lsp lsp-deferred)
   :custom
@@ -1168,11 +1180,6 @@ and (char-before (1- (point))) is the char before it."
     (lsp-deferred))
   :hook (python-ts-mode . my/lsp-python))
 
-;; Emacs 31 offers to install the tree-sitter grammar when it is missing
-(use-package python
-  :ensure nil
-  :defer t
-  :init (add-to-list 'major-mode-remap-alist '(python-mode . python-ts-mode)))
 ;; }}}
 
 ;;; Git {{{
@@ -1336,6 +1343,75 @@ that `cdlatex-math-symbol' inserts the $$ itself."
   :hook ((LaTeX-mode . evil-tex-mode)
          (org-mode . evil-tex-mode))
   :config (evil-tex-bind-to-cdlatex-accents-map '(("b" . "bm") ("t" . "text"))))
+;; }}}
+
+;;; Markdown {{{
+;; Built into Emacs 31. Its menu is markdown-hydra, under Menus.
+(use-package markdown-ts-mode
+  :ensure nil
+  :mode ("\\.md\\'" "\\.mdx\\'" "\\.markdown\\'")
+  :preface
+  (defconst my/markdown-ts-heading-re "^ \\{0,3\\}\\(#\\{1,6\\}\\)\\(?:[ \t]\\|$\\)"
+    "An ATX heading; group 1 is its # signs.")
+
+  (defun my/markdown-ts-heading-p ()
+    "Return non-nil if the last match is a heading, not a comment in code."
+    (save-match-data
+      (string-prefix-p "atx_h" (treesit-node-type
+                                (treesit-node-at (match-beginning 1) 'markdown)))))
+
+  (defun my/markdown-ts-outline-search (&optional bound move backward looking-at)
+    "Find headings at every level, for `outline-search-function'."
+    (if looking-at
+        (and (looking-at my/markdown-ts-heading-re) (my/markdown-ts-heading-p))
+      (let ((start (point)) found)
+        (while (and (not found)
+                    (if backward
+                        (re-search-backward my/markdown-ts-heading-re bound t)
+                      (re-search-forward my/markdown-ts-heading-re bound t)))
+          (setq found (my/markdown-ts-heading-p)))
+        (unless found
+          (goto-char (if move (or bound (if backward (point-min) (point-max))) start)))
+        found)))
+
+  (defun my/markdown-ts-outline-level ()
+    "Return the number of # signs in the heading at point."
+    (save-excursion
+      (beginning-of-line)
+      (if (looking-at my/markdown-ts-heading-re)
+          (- (match-end 1) (match-beginning 1))
+        1)))
+
+  (defun my/markdown-ts-tab ()
+    "Go to the next cell in a table, else fold or unfold the heading."
+    (interactive)
+    (call-interactively (if (bound-and-true-p markdown-ts-in-table-mode)
+                            #'markdown-ts-table-next-cell
+                          #'markdown-ts-outline-cycle)))
+
+  (defun my/markdown-ts-setup ()
+    "Set up heading search and Evil keys for Markdown."
+    (setq-local outline-search-function #'my/markdown-ts-outline-search
+                outline-level #'my/markdown-ts-outline-level)
+    (dolist (state '(normal visual))
+      (evil-local-set-key state (kbd "M-h") #'markdown-ts-promote)
+      (evil-local-set-key state (kbd "M-l") #'markdown-ts-demote))
+    (evil-local-set-key 'normal (kbd "<tab>") #'my/markdown-ts-tab)
+    (dolist (state '(normal insert))
+      (evil-local-set-key state (kbd "C-<tab>") #'outline-cycle-buffer)))
+  :hook ((markdown-ts-mode . markdown-ts-html-images-mode)
+         (markdown-ts-mode . my/markdown-ts-setup))
+  :custom
+  (markdown-ts-inline-images t)
+  (markdown-ts-image-max-width 400)   ; for images without a width
+  :init
+  (autoload 'markdown-ts-html-images-mode "markdown-ts-html-images" nil t)
+  (add-to-list 'major-mode-remap-alist '(markdown-mode . markdown-ts-mode))
+  :config
+  (require 'markdown-ts-mode-x)         ; table of contents, export
+  (require 'md-live-preview)
+  ;; markdown and markdown-inline, plus html, yaml and toml for embedded code
+  (markdown-ts-mode-install-parsers t))
 ;; }}}
 
 ;;; Org {{{
@@ -3462,16 +3538,12 @@ Afterwards, point is on the first of the sorted headings."
   (with-eval-after-load 'org-src
     (add-to-list 'org-src-lang-modes '("plantuml" . plantuml))))
 
-;; Highlighting in code blocks, and for the files themselves
+;; Highlighting in code blocks, and for the files themselves. Tree-sitter
+;; covers the rest (Dockerfile, Lua...); yaml-mode stays for docker-compose-mode.
 (use-package yaml-mode
-  :defer t)
-(use-package dockerfile-mode
   :defer t)
 (use-package docker-compose-mode        ; no longer on MELPA
   :ensure (:host github :repo "meqif/docker-compose-mode")
-  :defer t)
-(use-package lua-mode
-  :ensure nil                           ; built in since Emacs 31
   :defer t)
 
 ;; Stops the block background from being cut off at wrapped lines
@@ -4748,10 +4820,17 @@ transclusion is refreshed on save or when the buffer is closed."
     (general-define-key :states 'insert :keymaps 'local
                         "M-," #'org-hydra/body))
 
+  (defun my/local-leader-markdown ()
+    (general-define-key :states '(normal visual motion) :keymaps 'local
+                        "," #'markdown-hydra/body)
+    (general-define-key :states 'insert :keymaps 'local
+                        "M-," #'markdown-hydra/body))
+
   (defun my/local-leader-agenda ()
     (general-define-key :states '(normal visual motion) :keymaps 'local
                         "," #'agenda-hydra/body))
   :hook ((org-mode . my/local-leader-org)
+         (markdown-ts-mode . my/local-leader-markdown)
          (org-agenda-mode . my/local-leader-agenda))
   :demand t
   :config
@@ -4942,6 +5021,16 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" o" apropos-user-option "option")
   (" e" apropos-value "value"))
 ;; }}}
+
+;;;; Markdown {{{
+(defhydra markdown-hydra (:hint nil :exit t :idle 1)
+  (" l t" markdown-ts-toggle-hide-markup "Toggle markup" :column " preview")
+  (" t i" markdown-ts-toc-insert-template "Insert" :column " Table of content")
+  (" t g" markdown-ts-toc-generate "Generate" :column " Table of content")
+  (" t a" markdown-ts-toc-update-before-save-mode "Generate on save mode" :column " Table of content")
+  (" g g" consult-outline "Headlines" :column " Navigate")
+  (" e"   markdown-ts-convert "to file" :column " Export"))
+;;;; }}}
 
 ;;;; Org {{{
 (defhydra org-hydra (:hint nil :exit t :idle 1 )

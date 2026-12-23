@@ -24,15 +24,15 @@
 
 (defun my/restore-startup-settings ()
   "Undo the temporary startup settings."
-  ;; Big enough for LSP JSON bursts, small enough to keep GC pauses short.
-  (setq gc-cons-threshold (* 64 1024 1024)
-        gc-cons-percentage 0.1)
+  (setq gc-cons-percentage 0.1)
+  ;; gcmh (in init.el) sets the threshold and collects while idle. This is
+  ;; only a fallback, in case it isn't running (yet).
+  (unless (bound-and-true-p gcmh-mode)
+    (setq gc-cons-threshold (* 16 1024 1024)))
   ;; Merge rather than overwrite, to keep handlers added during init.
   (setq file-name-handler-alist
         (delete-dups (append file-name-handler-alist
-                             my/file-name-handler-alist)))
-  ;; Collect while idle instead of mid-typing.
-  (run-with-idle-timer 5 t #'garbage-collect))
+                             my/file-name-handler-alist))))
 
 (add-hook 'emacs-startup-hook #'my/restore-startup-settings)
 ;; }}}
