@@ -130,6 +130,27 @@
   (add-hook 'savehist-save-hook #'my/savehist-clean-kill-ring)
   (savehist-mode 1))
 
+;; Fill new files from a skeleton in skeletons/, then start typing below it
+(use-package autoinsert
+  :ensure nil
+  :custom
+  (auto-insert-directory (locate-user-emacs-file "skeletons/"))
+  (auto-insert-query nil)               ; don't ask for confirmation
+  (auto-insert-alist nil)               ; drop the built-in templates
+  :preface
+  (defun my/skeleton-start ()
+    "Go to the end of the skeleton, leave a blank line, and be ready to type."
+    (goto-char (point-max))
+    (unless (bolp) (insert "\n"))
+    (insert "\n")
+    (when (bound-and-true-p evil-local-mode)
+      (evil-insert-state)))
+  :config
+  (define-auto-insert "\\.sh\\'"     ["skeleton.sh" my/skeleton-start])
+  (define-auto-insert "\\.bash\\'"   ["skeleton.bash" my/skeleton-start])
+  (define-auto-insert "/tmp\\.py\\'" ["skeleton.py" my/skeleton-start])
+  (auto-insert-mode 1))
+
 ;; Make files that start with #! executable when saving them
 (use-package executable
   :ensure nil
