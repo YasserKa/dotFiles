@@ -759,6 +759,52 @@ On an Org list item, paste as a new item."
   (line-spacing 0.05)
   :config (global-visual-line-mode 1))
 ;; }}}
+
+;;;; Terminal frames {{{
+;; Images in kitty-compatible terminals
+(use-package kitty-graphics
+  :ensure (:host github :repo "cashmeredev/kitty-graphics.el")
+  :config
+  (define-advice kitty-graphics--query-text-sizing-support
+      (:before (&rest _) skip)
+    "Skip the test for large text, which erases the current line."
+    (unless (terminal-parameter nil 'kitty-graphics-text-sizing)
+      (set-terminal-parameter nil 'kitty-graphics-text-sizing 'none)))
+  (kitty-graphics-setup))
+
+;; Unambiguous keys (C-i vs TAB, M-x...) in terminals with the kitty keyboard protocol
+(use-package kkp
+  :hook (tty-setup . global-kkp-mode)
+  :preface
+  ;; HACK: work around kkp setup crashing on the first TTY frame from the daemon.
+  ;;
+  ;; Symptom: Alt-x inserts ";3u", and *Messages* shows:
+  ;;   kkp--terminal-setup: Key sequence ESC C-<delete> starts with
+  ;;   non-prefix key ESC
+  ;;
+  ;; Cause: kkp needs ESC to be a prefix in `input-decode-map', but something
+  ;; (probably Evil's ESC handling, see `evil-esc-mode') makes it a plain key.
+  ;; kkp then errors out after switching the terminal to KKP key codes but
+  ;; before installing the code that decodes them.
+  ;;
+  ;; Fix: inhibit Evil's ESC translation and clear any non-prefix ESC binding
+  ;; just before kkp sets up each terminal. Escape still works, since kkp
+  ;; decodes it separately.
+  ;;
+  ;; Advises an internal function, so recheck if this breaks after a kkp update.
+  ;; To see if it's still needed: remove it, restart the daemon, and try Alt-x
+  ;; in the first `emacsclient -nw' frame.
+  (defun my/kkp-free-esc-prefix (fn &rest args)
+    "Make sure ESC is a usable prefix while kkp installs its key decoding."
+    (let* ((evil-inhibit-esc t)
+           (esc (lookup-key input-decode-map [?\e])))
+      (when (and esc (not (keymapp esc)))
+        (message "[KKP fix] ESC was bound to %S in input-decode-map" esc)
+        (define-key input-decode-map [?\e] nil))
+      (apply fn args)))
+  :config
+  (advice-add 'kkp--terminal-setup :around #'my/kkp-free-esc-prefix))
+;; }}}
 ;; }}}
 
 ;;; Completion {{{
@@ -1420,19 +1466,106 @@ that `cdlatex-math-symbol' inserts the $$ itself."
     (evil-local-set-key 'normal (kbd "<tab>") #'my/markdown-ts-tab)
     (dolist (state '(normal insert))
       (evil-local-set-key state (kbd "C-<tab>") #'outline-cycle-buffer)))
-  :hook ((markdown-ts-mode . markdown-ts-html-images-mode)
-         (markdown-ts-mode . my/markdown-ts-setup))
+
+  (defun my/markdown-ts-show-images ()
+    "Draw images when a file opens; Emacs 31.1 only does so on toggling."
+    (when markdown-ts-inline-images
+      (treesit-font-lock-recompute-features '(image-preview))))
+
+  (defun my/markdown-ts-keep-heading-marks (function &rest args)
+    "Show the # of headings even when other markup is hidden."
+    (let ((markdown-ts-hide-markup nil))
+      (apply function args)))
+  :hook ((markdown-ts-mode . markdown-ts-toggle-hide-markup) ; hide markup at first
+         (markdown-ts-mode . my/markdown-ts-show-images)
+         (markdown-ts-mode . my/markdown-ts-setup)
+         (markdown-ts-mode . markdown-ts-html-images-mode)
+         (markdown-ts-mode . markdown-ts-kitty-images-mode))
   :custom
   (markdown-ts-inline-images t)
-  (markdown-ts-image-max-width 400)   ; for images without a width
+  (markdown-ts-image-max-width 400)     ; for images without a width
+  :custom-face
+  (markdown-ts-heading-1 ((t (:inherit outline-1 :weight bold :height 1.6))))
+  (markdown-ts-heading-2 ((t (:inherit outline-2 :weight bold :height 1.4))))
+  (markdown-ts-heading-3 ((t (:inherit outline-3 :weight bold :height 1.2))))
+  (markdown-ts-heading-4 ((t (:inherit outline-4 :weight bold :height 1.1))))
+  (markdown-ts-heading-5 ((t (:inherit outline-5 :weight bold))))
+  (markdown-ts-heading-6 ((t (:inherit outline-6 :weight normal))))
   :init
+  ;; Your own files in lisp/
   (autoload 'markdown-ts-html-images-mode "markdown-ts-html-images" nil t)
+  (autoload 'markdown-ts-kitty-images-mode "markdown-ts-kitty-images" nil t)
   (add-to-list 'major-mode-remap-alist '(markdown-mode . markdown-ts-mode))
   :config
   (require 'markdown-ts-mode-x)         ; table of contents, export
   (require 'md-live-preview)
   ;; markdown and markdown-inline, plus html, yaml and toml for embedded code
-  (markdown-ts-mode-install-parsers t))
+  (markdown-ts-mode-install-parsers t)
+  (advice-add 'markdown-ts--fontify-atx-delimiter :around
+              #'my/markdown-ts-keep-heading-marks))
+;; Draws formulas; markdown-ts-appear uses it
+(use-package mathjax
+  :ensure (:host github :repo "astoff/mathjax.el")
+  :defer t)
+
+;; Formulas drawn with MathJax (needs node)
+(use-package markdown-ts-appear
+  :ensure (:host github :repo "Thysrael/markdown-ts-appear")
+  :preface
+  (defun my/mathjax-ready-p ()
+    "Return non-nil if MathJax can run, building its bundle if needed."
+    (when-let* (((executable-find "node"))
+                (library (locate-library "mathjax.el")))
+      (let ((source (expand-file-name
+                     "math2svg.js" (file-name-directory (file-truename library))))
+            (bundle (expand-file-name
+                     "math2svg.js" (file-name-directory library))))
+        (unless (file-exists-p source)
+          (message "Building MathJax, only needed once...")
+          (let ((default-directory (file-name-directory source)))
+            (ignore-errors
+              (call-process "make" nil "*mathjax-build*" nil "elpa"))))
+        (when (and (file-exists-p source) (not (file-exists-p bundle)))
+          (make-symbolic-link source bundle t))
+        (file-exists-p bundle))))
+
+  (defun my/markdown-math-edit-p (&rest _)
+    "Return nil in the evil states for moving around."
+    (not (memq (bound-and-true-p evil-state) '(normal visual motion))))
+
+  (defun my/markdown-math ()
+    "Render the formulas in this Markdown buffer."
+    (when (my/mathjax-ready-p)
+      (require 'markdown-ts-appear-mathjax)
+      (markdown-ts-appear-mathjax-mode 1)))
+
+  (defun my/markdown-math-toggle ()
+    "Switch between drawn formulas and their source in this buffer."
+    (interactive)
+    (if (bound-and-true-p markdown-ts-appear-mathjax-mode)
+        (markdown-ts-appear-mathjax-mode -1)
+      (my/markdown-math)))
+
+  (defun my/markdown-toggle-rendering ()
+    "Toggle hidden markup, and show images and formulas only with it.
+Keeps the three in step, even if one was toggled on its own before."
+    (interactive)
+    (markdown-ts-toggle-hide-markup)
+    (let ((on markdown-ts-hide-markup))
+      (unless (eq (and markdown-ts-inline-images t) on)
+        (markdown-ts-toggle-inline-images))
+      (cond (on (my/markdown-math))
+            ((bound-and-true-p markdown-ts-appear-mathjax-mode)
+             (markdown-ts-appear-mathjax-mode -1)))))
+  :hook (markdown-ts-mode . my/markdown-math)
+  :init
+  (with-eval-after-load 'markdown-ts-mode
+    (keymap-set markdown-ts-mode-map "C-c C-x C-l" #'my/markdown-math-toggle))
+  ;; Show the source of a formula only while inserting, not on hover. In
+  ;; :init, because loading the MathJax part doesn't run this block's :config.
+  (with-eval-after-load 'markdown-ts-appear-mathjax
+    (advice-add 'markdown-ts-appear-mathjax--editing-p
+                :after-while #'my/markdown-math-edit-p)))
 ;; }}}
 
 ;;; Org {{{
@@ -5045,7 +5178,8 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
 
 ;;;; Markdown {{{
 (defhydra markdown-hydra (:hint nil :exit t :idle 1)
-  (" l t" markdown-ts-toggle-hide-markup "Toggle markup" :column " preview")
+  (" l t" my/markdown-toggle-rendering "Toggle markup" :column " preview")
+  (" p" md-live-preview-mode "Live preview" :column " preview")
   (" t i" markdown-ts-toc-insert-template "Insert" :column " Table of content")
   (" t g" markdown-ts-toc-generate "Generate" :column " Table of content")
   (" t a" markdown-ts-toc-update-before-save-mode "Generate on save mode" :column " Table of content")

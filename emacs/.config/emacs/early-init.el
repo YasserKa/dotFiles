@@ -64,6 +64,11 @@
 (setq menu-bar-mode nil
       tool-bar-mode nil
       scroll-bar-mode nil)
+;; Setting the variables above isn't enough in `emacs -nw': the terminal frame
+;; already has a menu bar.  Removing it later in startup clears the whole
+;; screen, which shows as a dark flicker.  So remove it here, before anything
+;; is drawn.
+(menu-bar-mode -1)
 ;; Don't resize the frame when fonts or bars change during startup.
 (setq frame-inhibit-implied-resize t)
 ;; }}}

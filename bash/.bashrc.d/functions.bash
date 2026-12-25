@@ -593,7 +593,7 @@ _org() {
 
 # Open daemonless Emacs
 _emacs() {
-	command emacs
+	command emacs "$@"
 }
 
 magit() {
