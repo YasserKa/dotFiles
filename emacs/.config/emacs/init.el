@@ -459,6 +459,26 @@ The DWIM behaviour of this command is as follows:
   (evil-define-key 'insert 'key-translation-map [?\C-h] [?\C-?])
   (define-key key-translation-map (kbd "C-<escape>") (kbd "ESC"))
 
+  ;; gl selects the text last inserted, pasted or yanked, like `[v`] in Vim
+  (defun my/evil-mark-last-insert ()
+    "Set the [ and ] markers around the text just inserted."
+    (when (and evil-current-insertion
+               (< (car evil-current-insertion) (cdr evil-current-insertion)))
+      (evil-set-marker ?\[ (car evil-current-insertion))
+      (evil-set-marker ?\] (1- (cdr evil-current-insertion)))))
+
+  (defun my/evil-select-last-insert ()
+    "Visually select the last inserted, pasted or yanked text."
+    (interactive)
+    (let ((beg (evil-get-marker ?\[))
+          (end (evil-get-marker ?\])))
+      (if (and beg end)
+          (evil-visual-select beg (1+ end) 'inclusive)
+        (user-error "No last inserted text"))))
+
+  (add-hook 'evil-insert-state-exit-hook #'my/evil-mark-last-insert)
+  (define-key evil-normal-state-map (kbd "gl") #'my/evil-select-last-insert)
+
   (evil-define-key nil 'global
     (kbd "<escape>") #'keyboard-escape-quit
     (kbd "C-+") #'text-scale-increase
@@ -550,6 +570,9 @@ On an Org list item, paste as a new item."
 ;; }}}
 
 ;;; Evil extras {{{
+(use-package evil-sort-items
+  :ensure nil)
+
 ;; Beam cursor in insert state in the terminal
 (use-package evil-terminal-cursor-changer
   :if (not (display-graphic-p))
@@ -629,6 +652,11 @@ On an Org list item, paste as a new item."
   (evil-define-key 'normal vundo-mode-map
     (kbd "j") #'vundo-next
     (kbd "k") #'vundo-previous))
+
+;; Search the undo history
+(use-package consult-vundo
+  :ensure nil
+  :commands consult-vundo)
 
 ;; Keep undo history between sessions
 (use-package undo-fu-session
@@ -804,6 +832,15 @@ On an Org list item, paste as a new item."
       (apply fn args)))
   :config
   (advice-add 'kkp--terminal-setup :around #'my/kkp-free-esc-prefix))
+
+;; Copy and paste through the system clipboard in terminal frames
+(use-package xclip
+  :custom
+  (xclip-method (cond ((getenv "WAYLAND_DISPLAY") 'wl-copy)
+                      ((executable-find "xclip") 'xclip)
+                      (t 'xsel)))
+  :config
+  (xclip-mode 1))
 ;; }}}
 ;; }}}
 
@@ -914,7 +951,7 @@ On an Org list item, paste as a new item."
   :config (marginalia-mode 1))
 
 (use-package consult
-  :demand t                             ; the link packages in lisp/ wait for it
+  :demand t
   :bind ([remap repeat-complex-command] . consult-complex-command)
   :config
   ;; Complete in the minibuffer where Corfu is off
@@ -1320,6 +1357,76 @@ Does nothing outside Sway, where swaymsg would fail or be missing."
                                       (height . 30)))))
   :hook (compilation-filter . ansi-color-compilation-filter)) ; colours in the output
 
+;;;; Config files {{{
+;; sxhkd and swhkd hotkey files
+(use-package sxhkdrc-mode
+  :mode "s[xw]hkdrc")
+
+;; kitty.conf and the other files in kitty's folder
+(use-package emacs
+  :ensure nil
+  :preface
+  (defvar kitty-conf-mode-syntax-table
+    (let ((st (make-syntax-table)))
+      (modify-syntax-entry ?_ "_" st)
+      (modify-syntax-entry ?\" "." st)
+      (modify-syntax-entry ?\n ">" st)
+      st))
+
+  (defvar kitty-conf-font-lock-keywords
+    '(("^[ \t]*\\(\\(?:glob\\|env\\|gen\\)?include\\)\\_>[ \t]+\\(.*\\)"
+       (1 font-lock-preprocessor-face) (2 font-lock-string-face))
+      ("^[ \t]*\\(map\\|mouse_map\\)[ \t]+\\(?:--[^ \t\n]+[ \t]+\\)*\\([^ \t\n]+\\)\\(?:[ \t]+\\([^ \t\n]+\\)\\)?"
+       (1 font-lock-keyword-face) (2 font-lock-constant-face)
+       (3 font-lock-function-name-face nil t))
+      ("^[ \t]*\\([a-z][a-z0-9_]*\\)\\_>" 1 font-lock-variable-name-face)
+      ("[ \t]\\(#[[:xdigit:]]\\{3,12\\}\\)\\_>" 1 font-lock-constant-face)
+      ("[ \t]\\(yes\\|no\\|none\\|auto\\)\\_>" 1 font-lock-builtin-face)
+      ("[ \t]\\(-?[0-9]+\\(?:\\.[0-9]+\\)?\\)\\_>" 1 font-lock-constant-face)))
+
+  (define-derived-mode kitty-conf-mode prog-mode "Kitty"
+    "Major mode for kitty terminal configuration files."
+    (setq-local comment-start "# ")
+    (setq-local comment-start-skip "#+[ \t]*")
+    ;; In kitty, # starts a comment only at the beginning of a line.
+    (setq-local syntax-propertize-function
+                (syntax-propertize-rules ("^[ \t]*\\(#\\)" (1 "<"))))
+    (setq-local font-lock-defaults '(kitty-conf-font-lock-keywords)))
+  :init
+  (add-to-list 'auto-mode-alist '("/kitty/.*\\.conf\\'" . kitty-conf-mode))
+  (add-to-list 'auto-mode-alist '("/kitty\\.conf\\'" . kitty-conf-mode)))
+
+;; ~/.mbsyncrc (isync)
+(use-package emacs
+  :ensure nil
+  :preface
+  (defvar mbsync-font-lock-keywords
+    `((,(concat "^[ \t]*\\("
+                (regexp-opt '("IMAPAccount" "IMAPStore" "MaildirStore"
+                              "Channel" "Group"))
+                "\\)\\_>[ \t]*\\(.*\\)")
+       (1 font-lock-keyword-face)
+       (2 font-lock-function-name-face))
+      ("^[ \t]*\\([[:alpha:]][[:alnum:]]*\\)" (1 font-lock-variable-name-face))
+      (":[^:\" \t\n]+:" . font-lock-type-face)
+      ("\\_<\\(?:yes\\|no\\|None\\|Both\\|Near\\|Far\\|All\\|Sync\\|Pull\\|Push\\|New\\|STARTTLS\\|IMAPS\\|Verbatim\\|Maildir\\+\\+\\|Legacy\\)\\(?:[ \t]\\|$\\)"
+       . font-lock-constant-face)
+      ("\\_<[0-9]+[kKmM]?[bB]?\\_>" . font-lock-constant-face)))
+
+  (define-derived-mode mbsync-mode prog-mode "mbsync"
+    "Major mode for editing mbsync/isync configuration files."
+    (modify-syntax-entry ?\" "\"")
+    (modify-syntax-entry ?\\ "\\")
+    (modify-syntax-entry ?\n ">")
+    ;; Only a # at the start of a line begins a comment.
+    (setq-local syntax-propertize-function
+                (syntax-propertize-rules ("^[ \t]*\\(#\\)" (1 "<"))))
+    (setq-local comment-start "# "
+                comment-start-skip "#+[ \t]*"
+                font-lock-defaults '(mbsync-font-lock-keywords nil t)))
+  :init
+  (add-to-list 'auto-mode-alist '("\\(?:mbsyncrc\\|isyncrc\\)\\'" . mbsync-mode)))
+;; }}}
 ;; }}}
 
 ;;; Git {{{
@@ -1565,7 +1672,6 @@ that `cdlatex-math-symbol' inserts the $$ itself."
   (markdown-ts-heading-5 ((t (:inherit outline-5 :weight bold))))
   (markdown-ts-heading-6 ((t (:inherit outline-6 :weight normal))))
   :init
-  ;; Your own files in lisp/
   (autoload 'markdown-ts-html-images-mode "markdown-ts-html-images" nil t)
   (autoload 'markdown-ts-kitty-images-mode "markdown-ts-kitty-images" nil t)
   (add-to-list 'major-mode-remap-alist '(markdown-mode . markdown-ts-mode))
@@ -2449,7 +2555,6 @@ Delete leftover previews from half-edited links inside the span."
 ;; }}}
 
 ;;;; Sidecar and own link packages {{{
-;; The packages with :ensure nil are in lisp/
 (use-package universal-sidecar
   :after org
   :custom (universal-sidecar-enable-timer nil)
@@ -5220,6 +5325,7 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" b" consult-buffer "Buffer")
   (" f" consult-find "File")
   (" r" recentf-open "Recent file")
+  (" u" consult-vundo "Undo history")
   (" s" sudo-edit "This file as root")
   (" S" sudo-edit-find-file "File as root")
   (" t" consult-line "Text in buffer")

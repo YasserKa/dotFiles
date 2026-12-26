@@ -58,6 +58,7 @@ zstyle ':completion:*' menu select
 autoload -Uz compinit; compinit
 zstyle ':completion:*' matcher-list 'm:{a-z}={A-Za-z}'
 compdef v='nvim'
+compdef _files _emacs # Make _emacs show files as autocompletion candidates
 
 # Add autocompletion for newly added packages
 # https://wiki.archlinux.org/title/zsh#Persistent_rehash
