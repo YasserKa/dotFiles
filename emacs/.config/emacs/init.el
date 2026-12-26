@@ -1247,6 +1247,79 @@ and (char-before (1- (point))) is the char before it."
     (lsp-deferred))
   :hook (python-ts-mode . my/lsp-python))
 
+;; Watch a file: M-x my/watch-file-mode runs it now and after every save,
+;; with the output in another frame (a new terminal in terminal Emacs)
+(use-package compile
+  :ensure nil
+  :preface
+  (defun my/sway-no-focus-watch ()
+    "Tell Sway not to focus new windows titled \"watch\".
+Does nothing outside Sway, where swaymsg would fail or be missing."
+    (when (and (getenv "SWAYSOCK") (executable-find "swaymsg"))
+      (unless (eq 0 (call-process "swaymsg" nil nil nil
+                                  "no_focus [title=\"^watch$\"]"))
+        (message "swaymsg failed to set the no_focus rule"))))
+
+  (defun my/watch-ensure-server ()
+    "Make sure this Emacs is running a server."
+    (require 'server)
+    (unless server-process
+      (when (server-running-p)          ; the name belongs to another Emacs
+        (setq server-name (format "emacs-%d" (emacs-pid))))
+      (server-start)))
+
+  (defun my/display-watch-buffer (buffer alist)
+    "Show BUFFER in a new frame, or a new terminal in terminal Emacs."
+    (if (display-graphic-p)
+        (display-buffer-pop-up-frame buffer alist)
+      (my/watch-ensure-server)
+      (call-process (or (getenv "TERMINAL") (user-error "$TERMINAL is not set"))
+                    nil 0 nil
+                    "--detach" "--title" "watch"
+                    "emacsclient" "-nw" "-s" server-name
+                    "--eval" (format "(switch-to-buffer %S)"
+                                     (buffer-name buffer)))
+      'fail))                           ; tells Emacs not to show it in this frame
+
+  (defun my/watch-file--run ()
+    "Run the current file in a compilation buffer in another frame."
+    ;; Loaded first, so the `let' below binds the real `compilation-always-kill'
+    (require 'compile)
+    (let* ((file (buffer-file-name))
+           (default-directory (file-name-directory file))
+           (buf-name (format "*watch: %s*" (file-name-nondirectory file)))
+           (compilation-always-kill t))   ; restart if still running
+      ;; Only needed when a new window is about to open
+      (unless (get-buffer-window buf-name t)
+        (my/sway-no-focus-watch))
+      (compilation-start (shell-quote-argument (file-local-name file))
+                         nil
+                         (lambda (_mode) buf-name))))
+
+  (define-minor-mode my/watch-file-mode
+    "Run the current file now and after every save."
+    :lighter " Watch"
+    (if my/watch-file-mode
+        (let ((file (buffer-file-name)))
+          (unless file
+            (setq my/watch-file-mode nil)
+            (user-error "Buffer is not visiting a file"))
+          (set-file-modes file (file-modes-symbolic-to-number
+                                "+x" (file-modes file)))
+          (add-hook 'after-save-hook #'my/watch-file--run nil t)
+          (my/watch-file--run))
+      (remove-hook 'after-save-hook #'my/watch-file--run t)))
+  :init
+  ;; Replaces any earlier version of the rule, so reloading init is safe
+  (setf (alist-get "\\`\\*watch: " display-buffer-alist nil nil #'equal)
+        '((display-buffer-reuse-window my/display-watch-buffer)
+          (reusable-frames . t)
+          (inhibit-switch-frame . t)
+          (pop-up-frame-parameters . ((name . "watch")
+                                      (width . 90)
+                                      (height . 30)))))
+  :hook (compilation-filter . ansi-color-compilation-filter)) ; colours in the output
+
 ;; }}}
 
 ;;; Git {{{
@@ -1559,8 +1632,6 @@ Keeps the three in step, even if one was toggled on its own before."
              (markdown-ts-appear-mathjax-mode -1)))))
   :hook (markdown-ts-mode . my/markdown-math)
   :init
-  (with-eval-after-load 'markdown-ts-mode
-    (keymap-set markdown-ts-mode-map "C-c C-x C-l" #'my/markdown-math-toggle))
   ;; Show the source of a formula only while inserting, not on hover. In
   ;; :init, because loading the MathJax part doesn't run this block's :config.
   (with-eval-after-load 'markdown-ts-appear-mathjax
@@ -4108,6 +4179,19 @@ with ::#custom-id they become [[#custom-id][Heading]]."
 
   (defun my/org-setup-yank-transform ()
     (add-hook 'yank-transform-functions #'my/org-localize-heading-links nil t))
+
+  (defun my/yank-org-link ()
+    "Copy an Org link to the current file and line to the kill ring.
+Works in any file, so you can link to a line of code from your notes."
+    (interactive)
+    (let* ((file (or (buffer-file-name (buffer-base-buffer))
+                     (user-error "Buffer is not visiting a file")))
+           (link (format "[[file:%s::%d][%s]]"
+                         file
+                         (line-number-at-pos nil t)
+                         (file-name-nondirectory file))))
+      (kill-new link)
+      (message "Copied: %s" link)))
   :hook (org-mode . my/org-setup-yank-transform)
   :init
   (with-eval-after-load 'embark-org
@@ -5114,6 +5198,7 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" H" help-hydra/body "help")
   (" x" my/scratch-buffer-other "scratch")
   (" o" indirect-open-hydra/body "indirect open")
+  (" c" kill-buffer-and-window "close buffer & window")
   (" f" find-hydra/body "find")
   (" e" toggle-plugins/body "toggle plugins")
   (" g" git-hydra/body "git")
