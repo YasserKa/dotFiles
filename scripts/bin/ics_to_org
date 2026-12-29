@@ -163,8 +163,12 @@ def replace_section(insert_lines, heading, file_path):
     if start is None:
         main_lines.append(f"{heading}")
         start = len(main_lines)
+    level = len(heading) - len(heading.lstrip("*"))
     end = start + 1
-    while end < len(main_lines) and not main_lines[end].startswith("* "):
+    while end < len(main_lines):
+        m = re.match(r"(\*+) ", main_lines[end])
+        if m and len(m.group(1)) <= level:
+            break
         end += 1
     return main_lines[: start + 1] + insert_lines + main_lines[end:]
 
