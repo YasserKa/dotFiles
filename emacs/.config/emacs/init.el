@@ -880,10 +880,11 @@ On an Org list item, paste as a new item."
   (corfu-popupinfo-delay '(0.5 . 0.2))
   (corfu-min-width 20) ;; Popup minimum width
   (corfu-on-exact-match nil)            ; don't auto-expand snippets
-  ;; Not in evil's ex prompt, with Vertico, or when typing passwords
+  ;; Not in evil's ex prompt, with Vertico or Helm, or when typing passwords
   (global-corfu-minibuffer
    (lambda ()
      (not (or (bound-and-true-p vertico--input)
+              (bound-and-true-p helm-alive-p)
               (eq (current-local-map) read-passwd-map)
               (eq (current-local-map) evil-ex-completion-map)))))
   :preface
@@ -1831,6 +1832,40 @@ Does nothing outside Sway, where swaymsg would fail or be missing."
 
 ;; .gitconfig, .gitignore and .gitattributes
 (use-package git-modes)
+
+;; Browse and stage the changed hunks of the repository, with a preview
+(use-package helm-hunks
+  :defer t
+  ;; setq, not :custom: it's a plain variable, which :custom can't set before loading
+  :init (setq helm-hunks-preview-diffs t))
+
+;; Only for helm-hunks; everything else uses Vertico
+(use-package helm
+  :defer t
+  :custom (helm-follow-mode-persistent t)
+  :preface
+  (defun my/helm-selection-keep-colors (&rest _)
+    "Show the selected candidate in bold, keeping its colours."
+    (when (facep 'helm-selection)
+      (set-face-attribute 'helm-selection nil
+                          :foreground 'unspecified :background 'unspecified
+                          :distant-foreground 'unspecified :inherit 'unspecified
+                          :inverse-video 'unspecified
+                          :weight 'bold :underline nil :extend nil)))
+  :config
+  ;; In terminals, keys like the arrows start with M-[. An empty prefix map
+  ;; makes Emacs wait for the rest of the sequence while Helm is open,
+  ;; instead of running Helm's M-[ binding.
+  (defvar my/helm-esc-bracket-map
+    (let ((map (make-sparse-keymap)))
+      (define-key map (kbd "M-[") (make-sparse-keymap))
+      map)
+    "Keymap that keeps M-[ a prefix while Helm is open.")
+  (add-to-list 'emulation-mode-map-alists
+               `((helm-alive-p . ,my/helm-esc-bracket-map)))
+
+  (my/helm-selection-keep-colors)
+  (add-hook 'enable-theme-functions #'my/helm-selection-keep-colors)) ; after a theme change
 ;; }}}
 
 ;;; LaTeX {{{
@@ -5729,7 +5764,8 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" k" git-gutter:previous-hunk "previous hunk")
   (" j" git-gutter:next-hunk "next hunk")
   (" S" magit-file-stage "stage buffer" :column " buffer")
-  (" d" vc-diff "file diff" :column " buffer")
+  (" d" vc-diff "show file diff" :column " buffer")
+  (" D" helm-hunks "Diff hunks" :column " navigation")
   (" R" vc-revert "revert file" :column " hunk")
   (" U" magit-file-unstage "unstage buffer")
   (" g" magit-status "status" :column " magit")
