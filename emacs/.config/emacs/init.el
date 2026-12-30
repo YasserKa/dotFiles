@@ -3005,6 +3005,7 @@ Delete leftover previews from half-edited links inside the span."
   :config
   (dolist (cmd '(my/org-backlinks
                  my/org-forward-links
+                 my/find-files
                  my/consult-org-agenda-by-priority
                  my/consult-org-agenda-by-schedule))
     (add-to-list 'my/open-elsewhere-commands cmd))

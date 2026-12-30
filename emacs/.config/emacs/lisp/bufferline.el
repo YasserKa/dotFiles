@@ -54,10 +54,10 @@
     ""))
 
 (defun my/bufferline-format ()
-  "Return a tab and a close button for each open file."
+  "Return a tab for each open file."
   (let ((current (window-buffer (or (minibuffer-selected-window)
                                     (selected-window)))))
-    (mapcan
+    (mapcar
      (lambda (buf)
        (let* ((focused (eq buf current))
               (face (if focused 'tab-bar-tab 'tab-bar-tab-inactive))
@@ -65,19 +65,15 @@
               ;; goes stale.
               (id (format (if focused "current-%d" "buffer-%d")
                           (buffer-local-value 'my/bufferline-index buf))))
-         (list
-          (list (intern id) 'menu-item
-                (concat (propertize " " 'face face)
-                        (my/bufferline-icon buf face)
-                        (propertize (concat (buffer-name buf)
-                                            (if (buffer-modified-p buf) " ●" ""))
-                                    'face face))
-                (lambda () (interactive) (switch-to-buffer buf))
-                :help (buffer-file-name buf))
-          (list (intern (concat "close-" id)) 'menu-item
-                (propertize " × " 'face face)
-                (lambda () (interactive) (kill-buffer buf))
-                :help "Close file"))))
+         (list (intern id) 'menu-item
+               (concat (propertize " " 'face face)
+                       (my/bufferline-icon buf face)
+                       (propertize (concat (buffer-name buf)
+                                           (if (buffer-modified-p buf) " ●" "")
+                                           " ")
+                                   'face face))
+               (lambda () (interactive) (switch-to-buffer buf))
+               :help (buffer-file-name buf))))
      (my/bufferline-buffers))))
 
 ;;;; Switching tabs
