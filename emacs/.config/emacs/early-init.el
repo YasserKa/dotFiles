@@ -73,9 +73,4 @@
 (setq frame-inhibit-implied-resize t)
 ;; }}}
 
-;;; Environment {{{
-;; Must be set before lsp-mode is compiled *and* loaded, so it stays here.
-(setenv "LSP_USE_PLISTS" "true")
-;; }}}
-
 ;;; early-init.el ends here

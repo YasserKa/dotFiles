@@ -582,8 +582,22 @@ On an Org list item, paste as a new item."
 (use-package mwim
   :defer t)
 
-(use-package evil-commentary
-  :config (evil-commentary-mode 1))
+;; gc comments, gy copies and comments; ic/ac are comment text objects
+(use-package evil-nerd-commenter
+  :after evil
+  :demand t
+  :config
+  (evil-define-key '(normal visual) 'global
+    "gc" #'evilnc-comment-operator
+    "gy" #'evilnc-copy-and-comment-operator)
+  (define-key evil-inner-text-objects-map "c" #'evilnc-inner-commenter)
+  (define-key evil-outer-text-objects-map "c" #'evilnc-outer-commenter)
+
+  ;; In a terminal, the clipboard may still hold old text when `gy' pastes.
+  (define-advice evilnc-comment-or-uncomment-region-then-action
+      (:around (fn &rest args) ignore-clipboard)
+    (let ((interprogram-paste-function nil))
+      (apply fn args))))
 
 (use-package evil-surround
   :config (global-evil-surround-mode 1))
@@ -743,6 +757,12 @@ On an Org list item, paste as a new item."
   :config
   (add-to-list 'nerd-icons-url-alist    ; hypothes.is links
                '("^\\(https?://\\)?\\(www\\.\\)?hyp\\.is" nerd-icons-mdicon "nf-md-alpha_h_box")))
+
+;; Icons in the completion lists
+(use-package nerd-icons-completion
+  :after marginalia
+  :hook (marginalia-mode . nerd-icons-completion-marginalia-setup)
+  :config (nerd-icons-completion-mode 1))
 ;; }}}
 
 ;;;; Mode line {{{
@@ -786,6 +806,10 @@ On an Org list item, paste as a new item."
   (fill-column 100)
   (line-spacing 0.05)
   :config (global-visual-line-mode 1))
+
+;; Your own file
+(use-package bufferline
+  :ensure nil)
 ;; }}}
 
 ;;;; Terminal frames {{{
@@ -924,7 +948,31 @@ On an Org list item, paste as a new item."
 
 (use-package yasnippet-capf
   :after (cape yasnippet)
-  :config (add-hook 'completion-at-point-functions #'yasnippet-capf))
+  :config
+  ;; Non-Eglot buffers
+  (add-hook 'completion-at-point-functions #'yasnippet-capf)
+
+  ;; Eglot buffers: LSP candidates and snippets together
+  (defalias 'my/eglot-yas-capf
+    (cape-capf-super #'eglot-completion-at-point #'yasnippet-capf))
+
+  (defun my/eglot-setup-capf ()
+    (if (eglot-managed-p)
+        (progn
+          (remove-hook 'completion-at-point-functions
+                       #'eglot-completion-at-point t)
+          (add-hook 'completion-at-point-functions #'my/eglot-yas-capf nil t)
+          ;; Added last, so tried first; only responds to paths
+          (add-hook 'completion-at-point-functions #'cape-file nil t))
+      (remove-hook 'completion-at-point-functions #'my/eglot-yas-capf t)
+      (remove-hook 'completion-at-point-functions #'cape-file t)))
+
+  (add-hook 'eglot-managed-mode-hook #'my/eglot-setup-capf)
+
+  ;; Refresh Eglot's candidates as you type
+  (with-eval-after-load 'eglot
+    (advice-add 'eglot-completion-at-point :around #'cape-wrap-buster)))
+
 ;; }}}
 
 ;;; Navigation {{{
@@ -955,7 +1003,12 @@ On an Org list item, paste as a new item."
   :bind ([remap repeat-complex-command] . consult-complex-command)
   :config
   ;; Complete in the minibuffer where Corfu is off
-  (setq completion-in-region-function #'consult-completion-in-region))
+  (setq completion-in-region-function #'consult-completion-in-region)
+
+  ;; Show xref results (definitions, references) with consult
+  (setq xref-show-xrefs-function #'consult-xref
+        xref-show-definitions-function #'consult-xref
+        consult-narrow-key "<"))
 
 ;; Actions on the thing at point or the selected candidate
 (use-package embark
@@ -1211,79 +1264,363 @@ and (char-before (1- (point))) is the char before it."
   :mode "\\.cron\\'")
 ;; }}}
 
-;; Used by lsp-mode to show diagnostics
-(use-package flycheck
-  :defer t)
 ;; }}}
 
 ;;; Programming {{{
-;; Tree-sitter modes wherever Emacs has one (python-ts-mode, bash-ts-mode,
-;; c-ts-mode...). Installing a grammar needs git and a C compiler.
+;;;; Tree-sitter {{{
+;; Tree-sitter modes wherever Emacs has one (python-ts-mode, bash-ts-mode...).
+;; Installing a grammar needs git and a C compiler.
 (use-package treesit
   :ensure nil
   :custom
   (treesit-auto-install-grammar 'always)  ; fetch missing grammars without asking
-  (treesit-enabled-modes t))              ; use the tree-sitter mode wherever one exists
+  (treesit-enabled-modes t)               ; use the tree-sitter mode wherever one exists
+  (treesit-font-lock-level 4))            ; highlight as much as the mode can
 
-(use-package lsp-mode
-  :commands (lsp lsp-deferred)
-  :custom
-  (lsp-keymap-prefix "C-c l")
-  (lsp-auto-guess-root t)
-  (lsp-completion-provider :none)       ; Corfu does it
-  (lsp-enable-on-type-formatting nil)
-  (lsp-enable-folding nil)
-  (lsp-signature-auto-activate nil)
-  (lsp-headerline-breadcrumb-enable nil)
+;; Text objects and motions from the syntax tree
+(use-package evil-textobj-tree-sitter
+  :ensure (:host github
+                 :repo "meain/evil-textobj-tree-sitter"
+                 :files (:defaults "queries" "treesit-queries"))
+  :after evil
   :preface
-  (defun my/lsp-corfu-setup ()
-    (setq-local completion-styles '(orderless)
-                completion-category-defaults nil))
-
-  ;; emacs-lsp-booster: https://github.com/blahgeek/emacs-lsp-booster
-  ;; It needs LSP_USE_PLISTS, which early-init.el sets.
-  (defun my/lsp-booster--advice-json-parse (old-fn &rest args)
-    "Read bytecode if present at point, else call OLD-FN with ARGS."
-    (or
-     (when (equal (following-char) ?#)
-       (let ((bytecode (read (current-buffer))))
-         (when (byte-code-function-p bytecode)
-           (funcall bytecode))))
-     (apply old-fn args)))
-
-  (defun my/lsp-booster--advice-final-command (old-fn cmd &optional test?)
-    "Prepend emacs-lsp-booster command to lsp CMD."
-    (let ((orig-result (funcall old-fn cmd test?)))
-      (if (and (not test?)                             ;; for check lsp-server-present?
-               (not (file-remote-p default-directory)) ;; see lsp-resolve-final-command, it would add extra shell wrapper
-               lsp-use-plists
-               (not (functionp 'json-rpc-connection))  ;; native json-rpc
-               (executable-find "emacs-lsp-booster"))
-          (progn
-            (when-let* ((command-from-exec-path (executable-find (car orig-result))))  ;; resolve command from exec-path (in case not found in $PATH)
-              (setcar orig-result command-from-exec-path))
-            (message "Using emacs-lsp-booster for %s!" orig-result)
-            (cons "emacs-lsp-booster" orig-result))
-        orig-result)))
-  :hook ((lsp-mode . my/lsp-corfu-setup)
-         (lsp-mode . lsp-enable-which-key-integration))
+  (defun my/next-function-start ()
+    "Go to the start of the next function."
+    (interactive)
+    (evil-textobj-tree-sitter-goto-textobj "function.outer"))
+  (defun my/prev-function-start ()
+    "Go to the start of the previous function."
+    (interactive)
+    (evil-textobj-tree-sitter-goto-textobj "function.outer" t))
+  (defun my/next-function-end ()
+    "Go to the end of the next function."
+    (interactive)
+    (evil-textobj-tree-sitter-goto-textobj "function.outer" nil t))
+  (defun my/prev-function-end ()
+    "Go to the end of the previous function."
+    (interactive)
+    (evil-textobj-tree-sitter-goto-textobj "function.outer" t t))
   :config
-  (advice-add (if (fboundp 'json-parse-buffer) 'json-parse-buffer 'json-read)
-              :around #'my/lsp-booster--advice-json-parse)
-  (advice-add 'lsp-resolve-final-command
-              :around #'my/lsp-booster--advice-final-command))
+  ;; Upstream maps bash-ts-mode to "sh", but the grammar is named "bash".
+  (setf (alist-get 'bash-ts-mode
+                   evil-textobj-tree-sitter-major-mode-language-alist)
+        "bash")
 
-(use-package lsp-ui
-  :commands lsp-ui-mode)
+  ;; Text objects: vaf, dif, yac, cia...
+  ;; NOTE: c here replaces evil-nerd-commenter's comment text object (ic/ac)
+  (define-key evil-outer-text-objects-map "f"
+              (evil-textobj-tree-sitter-get-textobj "function.outer"))
+  (define-key evil-inner-text-objects-map "f"
+              (evil-textobj-tree-sitter-get-textobj "function.inner"))
+  (define-key evil-outer-text-objects-map "c"
+              (evil-textobj-tree-sitter-get-textobj "class.outer"))
+  (define-key evil-inner-text-objects-map "c"
+              (evil-textobj-tree-sitter-get-textobj "class.inner"))
+  (define-key evil-outer-text-objects-map "a"
+              (evil-textobj-tree-sitter-get-textobj "parameter.outer"))
+  (define-key evil-inner-text-objects-map "a"
+              (evil-textobj-tree-sitter-get-textobj "parameter.inner"))
 
-(use-package lsp-pyright
-  :custom (lsp-pyright-diagnostic-mode "workspace")
+  ;; ]f [f ]F [F: next/previous function, start/end
+  (define-key evil-normal-state-map (kbd "]f") #'my/next-function-start)
+  (define-key evil-normal-state-map (kbd "[f") #'my/prev-function-start)
+  (define-key evil-normal-state-map (kbd "]F") #'my/next-function-end)
+  (define-key evil-normal-state-map (kbd "[F") #'my/prev-function-end))
+
+;; Python scripts run with "#!/usr/bin/env -S uv run --script"
+(use-package python
+  :ensure nil
+  :init (add-to-list 'interpreter-mode-alist '("uv" . python-mode)))
+;; }}}
+
+;;;; Projects {{{
+(use-package project
+  :ensure nil
+  :custom
+  ;; Also treat a folder with pyproject.toml as a project root (not only git repos)
+  (project-vc-extra-root-markers '("pyproject.toml")))
+;; }}}
+
+;;;; Eglot (LSP) {{{
+;; Newer versions than Emacs ships, for the newest Eglot
+(use-package jsonrpc)
+(use-package xref)
+
+(use-package eglot
   :preface
-  (defun my/lsp-python ()
-    (require 'lsp-pyright)
-    (lsp-deferred))
-  :hook (python-ts-mode . my/lsp-python))
+  (defun my/eglot-format-on-save ()
+    "Format with Eglot before saving, unless apheleia formats this buffer."
+    (when (and (fboundp 'eglot-managed-p) (eglot-managed-p) ; Eglot may not be loaded yet
+               (eglot-server-capable :documentFormattingProvider)
+               (not (and (bound-and-true-p apheleia-mode)
+                         (fboundp 'apheleia--get-formatters)
+                         (apheleia--get-formatters))))
+      (eglot-format-buffer)))
 
+  (defun my/eglot-broad-root-p (server)
+    "Non-nil if SERVER's project root is $HOME or a parent of it."
+    (file-in-directory-p "~/" (project-root (eglot--project server))))
+
+  (defun my/eglot-prune-locals (symbols)
+    "Remove children of functions, methods and constructors from SYMBOLS."
+    (mapcar (lambda (s)
+              (plist-put (copy-sequence s) :children
+                         ;; LSP kinds: 6 method, 9 constructor, 12 function
+                         (unless (memq (plist-get s :kind) '(6 9 12))
+                           (my/eglot-prune-locals (plist-get s :children)))))
+            symbols))
+
+  (defun my/eglot-prune-locals-args (args)
+    "Prune local symbols from the symbol list in ARGS, for imenu."
+    (list (my/eglot-prune-locals (car args))))
+
+  (defun my/eglot-add-parens (capf)
+    "Wrap CAPF's exit function to insert parens after Python callables."
+    (if (not (and (consp capf) (derived-mode-p 'python-base-mode)))
+        capf
+      (let* ((plist (nthcdr 3 capf))
+             (exit (plist-get plist :exit-function))
+             (kind-fn (plist-get plist :company-kind)))
+        (append
+         (list (nth 0 capf) (nth 1 capf) (nth 2 capf)
+               :exit-function
+               (lambda (cand status)
+                 (let ((kind (and kind-fn (funcall kind-fn cand))))
+                   (when exit (funcall exit cand status))
+                   (when (and (eq status 'finished)
+                              (memq kind '(function method))
+                              (not (eq (char-after) ?\())
+                              (not (memq (char-before) '(?\( ?\))))
+                              (not (save-excursion
+                                     (beginning-of-line)
+                                     (looking-at-p
+                                      "\\s-*\\(from\\|import\\)\\_>"))))
+                     (insert "()")
+                     (backward-char)))))
+         plist))))
+
+  ;; basedpyright checks open files only, or the whole project
+  (defvar my/eglot-workspace-diagnostics nil
+    "Non-nil means basedpyright checks the whole project.")
+
+  (defun my/eglot-python-config (&optional _server)
+    "Return the basedpyright settings."
+    `(:basedpyright
+      (:analysis
+       (:typeCheckingMode "standard"
+                          :diagnosticMode ,(if my/eglot-workspace-diagnostics "workspace" "openFilesOnly")
+                          :diagnosticSeverityOverrides (:reportUnusedImport "none"
+                                                                            :reportUnusedVariable "none")))))
+
+  (defun my/eglot-toggle-workspace-diagnostics ()
+    "Switch basedpyright between checking open files and the whole project."
+    (interactive)
+    (setq my/eglot-workspace-diagnostics (not my/eglot-workspace-diagnostics))
+    (eglot-signal-didChangeConfiguration (eglot-current-server))
+    (message "basedpyright checks %s"
+             (if my/eglot-workspace-diagnostics "the whole project" "open files only")))
+  :hook (((python-mode python-ts-mode) . eglot-ensure)
+         (before-save . my/eglot-format-on-save))
+  :custom
+  (eglot-sync-connect nil)              ; don't block while the server starts
+  (eglot-max-file-watches nil)
+  (eglot-watch-files-outside-project-root nil)
+  ;; Don't log server messages; set :size to 2000000 to debug with M-x eglot-events-buffer
+  (eglot-events-buffer-config '(:size 0 :format full))
+  (eglot-ignored-server-capabilities '(:documentOnTypeFormattingProvider))
+  (eglot-autoshutdown t)                ; stop the server when its last buffer is killed
+  (eglot-extend-to-xref t)              ; also in non-project files you jump to
+  :init
+  ;; eldoc-box shows the documentation instead (K, and while inserting)
+  (remove-hook 'eldoc-display-functions 'eldoc-display-in-echo-area)
+  (setq-default eglot-workspace-configuration #'my/eglot-python-config)
+  :config
+  (add-to-list 'eglot-stay-out-of 'flymake) ; Flycheck reports instead
+
+  ;; Don't let Eglot watch, or basedpyright index, the whole home directory
+  (cl-defmethod eglot-register-capability :around
+    (server (_method (eql workspace/didChangeWatchedFiles)) _id &rest _params)
+    (if (my/eglot-broad-root-p server)
+        (list t "OK")
+      (cl-call-next-method)))
+  (cl-defmethod eglot-workspace-folders :around (server)
+    (if (my/eglot-broad-root-p server)
+        []
+      (cl-call-next-method)))
+
+  (setq refactor-indicator "💡"
+        refactor-indications '(eldoc-hint nearby))
+
+  (set-face-attribute 'eglot-highlight-symbol-face nil
+                      :inherit 'highlight
+                      :underline 'unspecified
+                      :weight 'unspecified)
+
+  ;; Only top-level symbols in imenu, not each function's locals
+  (advice-add 'eglot--imenu-DocumentSymbol :filter-args #'my/eglot-prune-locals-args)
+  (advice-add 'eglot-completion-at-point :filter-return #'my/eglot-add-parens)
+
+  (with-eval-after-load 'doom-modeline
+    (setq doom-modeline-eglot-mode-line-format
+          (remq 'eglot-mode-line-progress doom-modeline-eglot-mode-line-format)))
+
+  ;; Python: basedpyright and ruff together, through rass
+  ;; (for basedpyright alone: ("basedpyright-langserver" "--stdio"))
+  (add-to-list 'eglot-server-programs
+               '((python-mode python-ts-mode)
+                 . ("rass" "--" "basedpyright-langserver" "--stdio"
+                    "--" "ruff" "server"
+                    :initializationOptions
+                    (:settings (:fixAll :json-false
+                                        :organizeImports :json-false
+                                        :lint (:ignore ["F821"])))))))
+
+;; Documentation in a child frame: K in normal state, and while inserting
+(use-package eldoc-box
+  :preface
+  (defun my/eldoc-box-insert-on ()
+    "Show documentation while inserting."
+    (eldoc-box-hover-at-point-mode 1))
+
+  (defun my/eldoc-box-insert-off ()
+    "Stop showing documentation after inserting."
+    (eldoc-box-hover-at-point-mode -1))
+
+  (defun my/eglot-evil-keys ()
+    "Set up K and the insert-state documentation in Eglot buffers."
+    (evil-local-set-key 'normal (kbd "K") #'eldoc-box-help-at-point)
+    (add-hook 'evil-insert-state-entry-hook #'my/eldoc-box-insert-on nil t)
+    (add-hook 'evil-insert-state-exit-hook #'my/eldoc-box-insert-off nil t))
+  :hook (eglot-managed-mode . my/eglot-evil-keys)
+  :custom
+  (eldoc-box-max-pixel-width 800)
+  (eldoc-box-max-pixel-height 600)
+  (eldoc-box-hover-display-frame-above-point t)
+  (eldoc-idle-delay 0.75))
+
+;; eldoc-box uses it to highlight the documentation
+(use-package markdown-mode
+  :defer t)
+
+;; Highlight the symbol at point, where Eglot can't
+(use-package idle-highlight-mode
+  :preface
+  (defun my/idle-highlight-unless-eglot ()
+    "Use `idle-highlight-mode' only when Eglot can't highlight."
+    (idle-highlight-mode
+     (if (and (eglot-managed-p)
+              (eglot-server-capable :documentHighlightProvider))
+         -1
+       1)))
+  :hook ((prog-mode . idle-highlight-mode)
+         (eglot-managed-mode . my/idle-highlight-unless-eglot))
+  :custom (idle-highlight-idle-time 0.75)
+  :config
+  (set-face-attribute 'idle-highlight nil
+                      :inherit 'highlight
+                      :foreground 'unspecified
+                      :background 'unspecified
+                      :underline 'unspecified
+                      :weight 'unspecified))
+
+;; Insert a docstring template for the function at point; your own file
+(use-package docgen
+  :ensure nil
+  :after yasnippet
+  :bind (("C-c d" . docgen)
+         ("C-c D" . docgen-file)))
+;; }}}
+
+;;;; Diagnostics and formatting {{{
+(use-package flycheck
+  :demand t                             ; :bind would otherwise delay it to M-n
+  :preface
+  ;; M-n and M-p scroll the documentation when it's shown, else go to errors
+  (defun my/eldoc-box-open-p ()
+    "Non-nil if eldoc-box is showing documentation."
+    (and (fboundp 'eldoc-box--frame-visible-p)
+         (eldoc-box--frame-visible-p)))
+
+  (defun my/scroll-or-next-error ()
+    "Scroll the documentation down, or go to the next error."
+    (interactive)
+    (cond ((my/eldoc-box-open-p) (call-interactively #'eldoc-box-scroll-up))
+          ((bound-and-true-p flycheck-mode)
+           (call-interactively #'flycheck-next-error))))
+
+  (defun my/scroll-or-previous-error ()
+    "Scroll the documentation up, or go to the previous error."
+    (interactive)
+    (cond ((my/eldoc-box-open-p) (call-interactively #'eldoc-box-scroll-down))
+          ((bound-and-true-p flycheck-mode)
+           (call-interactively #'flycheck-previous-error))))
+  :bind (("M-n" . my/scroll-or-next-error)
+         ("M-p" . my/scroll-or-previous-error))
+  :custom
+  (flycheck-mode-line-scope 'project)   ; project-wide counts in the mode line
+  (flycheck-navigation-scope 'project)
+  :config
+  (global-flycheck-lsp-mode 1)          ; Flycheck's own LSP client, for lint servers
+  (global-flycheck-eglot-mode 1))       ; Eglot's diagnostics, and only those
+
+(use-package consult-flycheck
+  :after (consult flycheck))
+
+;; Format on save in every language apheleia has a formatter for
+(use-package apheleia
+  :config
+  ;; Python: sort imports, then format, both with Ruff (default is Black)
+  (setf (alist-get 'python-mode apheleia-mode-alist) '(ruff-isort ruff)
+        (alist-get 'python-ts-mode apheleia-mode-alist) '(ruff-isort ruff))
+  (apheleia-global-mode 1))
+;; }}}
+
+;;;; Navigation {{{
+;; Go to a definition by searching, where no language server knows it
+(use-package dumb-jump
+  :custom (dumb-jump-prefer-searcher 'rg)
+  :init
+  ;; Global, so tried after the buffer's own backends (Eglot's)
+  (add-hook 'xref-backend-functions #'dumb-jump-xref-activate))
+
+;; Your own file
+(use-package symbol-tree
+  :ensure nil
+  :bind ("M-g s" . my/symbol-tree))
+
+;; TODO, FIXME... highlighted; ]t and [t go to the next and previous one
+(use-package hl-todo
+  :custom
+  (hl-todo-keyword-delimiters 'word)    ; needed by consult-todo-project and -dir
+  (hl-todo-wrap-movement t)
+  (hl-todo-keyword-faces
+   '(("TODO"  . warning)
+     ("FIXME" . error)
+     ("BUG"   . error)
+     ("HACK"  . font-lock-constant-face)
+     ("NOTE"  . success)))
+  :config
+  (global-hl-todo-mode 1)
+  (define-key evil-normal-state-map (kbd "]t") #'hl-todo-next)
+  (define-key evil-normal-state-map (kbd "[t") #'hl-todo-previous))
+
+(use-package consult-todo
+  :bind (("C-c t t" . consult-todo)          ; current buffer
+         ("C-c t a" . consult-todo-all)      ; all open buffers
+         ("C-c t p" . consult-todo-project)  ; current project
+         ("C-c t d" . consult-todo-dir)      ; current directory (C-u to choose)
+         ("C-c t i" . hl-todo-insert))
+  :custom
+  (consult-todo-only-comment t)              ; buffer searches only
+  (consult-todo-narrow
+   '((?t . "TODO")
+     (?f . "FIXME")
+     (?b . "BUG")
+     (?h . "HACK")
+     (?n . "NOTE"))))
+;; }}}
+
+;;;; Running files {{{
 ;; Watch a file: M-x my/watch-file-mode runs it now and after every save,
 ;; with the output in another frame (a new terminal in terminal Emacs)
 (use-package compile
@@ -1355,7 +1692,8 @@ Does nothing outside Sway, where swaymsg would fail or be missing."
           (pop-up-frame-parameters . ((name . "watch")
                                       (width . 90)
                                       (height . 30)))))
-  :hook (compilation-filter . ansi-color-compilation-filter)) ; colours in the output
+  :hook (compilation-filter . ansi-color-compilation-filter))
+;; }}}
 
 ;;;; Config files {{{
 ;; sxhkd and swhkd hotkey files
@@ -5218,6 +5556,25 @@ transclusion is refreshed on save or when the buffer is closed."
            if (and (boundp mode) (symbol-value mode))
            collect mode))
 
+(defun my/find-files ()
+  "Fuzzy-find files in the project or current directory, with preview."
+  (interactive)
+  (require 'consult)
+  (let* ((project (project-current))
+         (default-directory (expand-file-name
+                             (if project (project-root project)
+                               default-directory)))
+         (completion-category-overrides '((file (styles flex)))))
+    (find-file
+     (consult--read
+      (process-lines "fd" "--type" "f" "--hidden"
+                     "--exclude" ".git" "--color=never")
+      :prompt "Files: "
+      :category 'file
+      :require-match t
+      :state (consult--file-preview)
+      :preview-key '(:debounce 0.2 any)))))
+
 (defun my/describe-active-minor-mode (mode)
   "Get information on an active minor mode. Use `describe-minor-mode' for a
 selection of all minor-modes, active or not."
@@ -5244,6 +5601,14 @@ selection of all minor-modes, active or not."
       (switch-to-buffer ind)
       (delete-other-windows)
       (select-frame-set-input-focus frame))))
+
+(defun my/kill-other-file-buffers ()
+  "Kill all file-visiting buffers except the current one."
+  (interactive)
+  (dolist (buf (delq (current-buffer) (buffer-list)))
+    (when (buffer-file-name buf)
+      (kill-buffer buf)))
+  (delete-other-windows))
 
 (defun my/org-tree-to-indirect-buffer-new-frame (&optional arg)
   "Open subtree in a new frame as an indirect buffer (always a new frame)."
@@ -5305,7 +5670,11 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" o" indirect-open-hydra/body "indirect open")
   (" c" kill-buffer-and-window "close buffer & window")
   (" f" find-hydra/body "find")
+  (" a" docgen "annotation")
+  (" b" buffers-hydra/body "Buffers")
   (" e" toggle-plugins/body "toggle plugins")
+  (" l" lsp-hydra/body "LSP")
+  (" u" toggle-hydra/body "Toggle")
   (" g" git-hydra/body "git")
   ;; Exit Emacs (1 window) or window (>1 window)
   (" q" evil-quit-all "Exit Emacs")
@@ -5321,15 +5690,37 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" b" (clone-indirect-buffer nil t) "open in new buffer")
   (" f" (my/clone-indirect-buffer-new-frame) "open in new frame"))
 
+(defhydra buffers-hydra (:exit t :idle 1)
+  (" O" my/kill-other-file-buffers "Remove other buffers"))
+
 (defhydra find-hydra (:exit t :idle 1)
   (" b" consult-buffer "Buffer")
-  (" f" consult-find "File")
+  (" f" my/find-files "File")
   (" r" recentf-open "Recent file")
   (" u" consult-vundo "Undo history")
   (" s" sudo-edit "This file as root")
   (" S" sudo-edit-find-file "File as root")
   (" t" consult-line "Text in buffer")
   (" T" consult-ripgrep "Text in directory"))
+
+(defhydra lsp-hydra (:exit t :hint nil :idle 1)
+  (" w" my/eglot-toggle-workspace-diagnostics "Between workspace & OpenFilesOnly diagnostics" :column " Toggle")
+  (" k" eldoc-doc-buffer "Eldoc buffer")
+  (" v" global-flycheck-annotate-mode "Visual text")
+  (" i" eglot-inlay-hints-mode "Inlay hints")
+  (" h" eglot-show-call-hierarchy "Show call hierarchy")
+  (" D" consult-flycheck "Diagnostics" :column "Search")
+  (" s" my/symbol-tree "Symbols")
+  (" t" consult-todo-all "TODOs buffers")
+  (" T" consult-todo-project "TODOs project")
+  (" r" eglot-rename "Rename symbol" :column " Actions")
+  (" f" apheleia-format-buffer "Format buffer")
+  (" a" eglot-code-actions "Code action")
+  )
+
+(defhydra toggle-hydra (:exit t :hint nil :idle 1)
+  (" d" flycheck-mode "Diagnostics" :column " LSP")
+  (" f" apheleia-global-mode "Autoformatting"))
 
 (defhydra git-hydra (:exit t :hint nil :idle 1)
   (" r" git-gutter:revert-hunk "revert hunk" :column " hunk")

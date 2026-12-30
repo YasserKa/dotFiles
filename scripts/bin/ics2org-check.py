@@ -152,6 +152,7 @@ def is_confirmed(ev, my_emails, include_tentative):
             return True
         att = ev.get("ATTENDEE")
         att = att if isinstance(att, list) else ([att] if att else [])
+
         for a in att:
             if _addr(a) in my_emails:
                 ps = str(a.params.get("PARTSTAT", "")).upper()
@@ -187,6 +188,7 @@ def confirmed_events(cal, tz, start, end, my_emails, include_tentative, include_
         if e <= s:
             continue
         uid = str(ev.get("UID", "")) + "@" + s.strftime("%Y%m%dT%H%M")
+
         out.append(
             {
                 "uid": uid,

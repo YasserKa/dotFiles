@@ -45,6 +45,18 @@ return {
     -- client specific configuration can also go in `lsp/` in your configuration root (see `:h lsp-config`)
     config = {
       -- ["*"] = { capabilities = {} }, -- modify default LSP client settings such as capabilities
+      basedpyright = {
+        init_options = {
+          diagnosticMode = "workspace",
+          disablePullDiagnostics = true,
+        },
+        settings = {
+          basedpyright = {
+            disablePullDiagnostics = true,
+            analysis = { diagnosticMode = "workspace" },
+          },
+        },
+      },
     },
     -- customize how language servers are attached
     handlers = {

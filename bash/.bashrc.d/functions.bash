@@ -581,14 +581,14 @@ org() {
 		emacsclient --socket-name="$EMACS_ORG_SOCKET" --no-wait  --create-frame --frame-parameters='((title . "'"$NAME"'"))' "$NOTES_ORG_HOME/capture.org"
 	}
 	if [[ "$first_time" == "true" ]]; then
-		emacsclient --socket-name="$EMACS_ORG_SOCKET" --no-wait --eval "(my/open-super-agenda)"
+		emacsclient --socket-name="$EMACS_ORG_SOCKET" --no-wait --eval "(progn (my/open-super-agenda) (tab-bar-mode -1))"
 	fi
 	goto_window "^${NAME}$"
 }
 
 # Open org notes without emacsclient to test config
 _org() {
-	command emacs --file="$NOTES_ORG_HOME/capture.org"
+	command emacs --eval '(tab-bar-mode -1)' --file="$NOTES_ORG_HOME/capture.org"
 }
 
 # Open daemonless Emacs
