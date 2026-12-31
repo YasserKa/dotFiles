@@ -101,7 +101,7 @@ setup-tuir:
 .PHONY: post-install-packages
 post-install-packages: stow-packages install-pypi-packages setup-systemd-services setup-qutebrowser setup-tuir
 	@# Needed for latex lsp in nvim
-	@npm install -g tree-sitter-cli
+	@npm install -g tree-sitter-cli bash-language-server icsorg
 	@# Setup editors
 	nvim  --headless -c 'quitall'
 	@# Setup Zsh plugin manager & shell

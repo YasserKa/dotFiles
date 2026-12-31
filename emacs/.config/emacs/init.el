@@ -376,9 +376,10 @@ The DWIM behaviour of this command is as follows:
 (use-package evil
   :ensure (:wait t)
   :demand t
+  :init
+  (setq evil-want-Y-yank-to-eol t)
   :custom
   (evil-want-keybinding nil)            ; needed by evil-collection
-  (evil-want-Y-yank-to-eol t)
   (evil-want-C-u-scroll t)
   (evil-want-C-u-delete t)
   (evil-split-window-below t)
@@ -604,7 +605,9 @@ On an Org list item, paste as a new item."
 
 ;; % jumps between matching tags
 (use-package evil-matchit
-  :config (global-evil-matchit-mode 1))
+  :config
+  (global-evil-matchit-mode 1)
+  (evilmi-load-plugin-rules '(bash-ts-mode) '(simple sh))) ; % in bash-ts-mode too
 
 ;; Align, e.g. gaip=
 (use-package evil-lion
@@ -942,7 +945,27 @@ On an Org list item, paste as a new item."
     "Update the mirrors of the current snippet; insert nothing."
     (when-let* ((snippet (car (yas-active-snippets))))
       (yas--update-mirrors snippet))
-    nil))
+    nil)
+
+  (defun my/yas-choose (choices)
+    "Pick a value from CHOICES, matching on value or description.
+CHOICES is a list of (VALUE DESCRIPTION).  If a minibuffer is already
+active, e.g. during a consult-yasnippet preview, return the first
+value without prompting."
+    (cond
+     ((or yas-moving-away-p yas-modified-p) nil)
+     ((active-minibuffer-window) (caar choices))
+     (t
+      (let ((table (mapcar (lambda (c)
+                             (cons (concat (propertize (car c) 'face 'font-lock-keyword-face)
+                                           "  " (cadr c))
+                                   (car c)))
+                           choices)))
+        (cdr (assoc (completing-read "Choose: " table nil t) table)))))))
+
+;; Pick a snippet with a preview
+(use-package consult-yasnippet
+  :defer t)
 
 (use-package yasnippet-snippets
   :after yasnippet)
@@ -1413,6 +1436,26 @@ and (char-before (1- (point))) is the char before it."
                           :diagnosticSeverityOverrides (:reportUnusedImport "none"
                                                                             :reportUnusedVariable "none")))))
 
+  (defun my/eglot-bash-config (_server)
+    "Settings for bash-language-server."
+    '(:bashIde
+      (:shellcheckArguments
+       ["--enable=check-unassigned-uppercase,deprecate-which,add-default-case,avoid-nullary-conditions"]
+       :includeAllWorkspaceSymbols t
+       :shfmt (:caseIndent t
+                           :spaceRedirects t))))
+
+  (defun my/eglot-workspace-config (server)
+    "Combined workspace configuration for all Eglot servers."
+    (append (my/eglot-python-config server)
+            (my/eglot-bash-config server)))
+
+  (defun my/bash-eglot-ensure ()
+    "Start Eglot for sh/bash, but not zsh, fish, etc."
+    (when (or (derived-mode-p 'bash-ts-mode)
+              (memq sh-shell '(sh bash)))
+      (eglot-ensure)))
+
   (defun my/eglot-toggle-workspace-diagnostics ()
     "Switch basedpyright between checking open files and the whole project."
     (interactive)
@@ -1421,6 +1464,7 @@ and (char-before (1- (point))) is the char before it."
     (message "basedpyright checks %s"
              (if my/eglot-workspace-diagnostics "the whole project" "open files only")))
   :hook (((python-mode python-ts-mode) . eglot-ensure)
+         (sh-base-mode . my/bash-eglot-ensure)
          (before-save . my/eglot-format-on-save))
   :custom
   (eglot-sync-connect nil)              ; don't block while the server starts
@@ -1434,7 +1478,7 @@ and (char-before (1- (point))) is the char before it."
   :init
   ;; eldoc-box shows the documentation instead (K, and while inserting)
   (remove-hook 'eldoc-display-functions 'eldoc-display-in-echo-area)
-  (setq-default eglot-workspace-configuration #'my/eglot-python-config)
+  (setq-default eglot-workspace-configuration #'my/eglot-workspace-config)
   :config
   (add-to-list 'eglot-stay-out-of 'flymake) ; Flycheck reports instead
 
@@ -1524,12 +1568,125 @@ and (char-before (1- (point))) is the char before it."
                       :underline 'unspecified
                       :weight 'unspecified))
 
+;; Highlighting pairs such as if/else
+(use-package keyword-match
+  :ensure nil
+  :config (global-keyword-match-mode 1))
+
 ;; Insert a docstring template for the function at point; your own file
 (use-package docgen
   :ensure nil
   :after yasnippet
   :bind (("C-c d" . docgen)
          ("C-c D" . docgen-file)))
+;; }}}
+
+;;;; Shell scripts {{{
+(use-package sh-script
+  :ensure nil
+  :custom
+  (sh-basic-offset 2)
+  (sh-indentation 2)
+  :preface
+  (defun my/sh-setup ()
+    "Indent with spaces, as wide as `sh-basic-offset'."
+    ;; Eglot sends `tab-width' to the server, and shfmt indents by it
+    (setq-local indent-tabs-mode nil
+                tab-width sh-basic-offset))
+
+  ;; Completion with Eglot: environment variables after $, and arguments
+  ;; (subcommands, options...) from Bash's own completion
+  (defun my/sh-env-capf ()
+    "Complete environment variables after $ or ${."
+    ;; Use the same bounds as Eglot, or Cape can't merge the two
+    (let* ((bounds (or (bounds-of-thing-at-point 'symbol)
+                       (cons (point) (point))))
+           (beg (car bounds)))
+      (when (save-excursion
+              (goto-char beg)
+              (skip-chars-backward "{#!")
+              (eq (char-before) ?$))
+        (list beg (cdr bounds)
+              (delete-dups
+               (delq nil
+                     (mapcar (lambda (entry)
+                               (when (string-match "\\`\\([[:alpha:]_][[:alnum:]_]*\\)=" entry)
+                                 (propertize (match-string 1 entry) 'my/sh-env t)))
+                             process-environment)))
+              :exclusive 'no
+              :annotation-function (lambda (_) " Env")
+              :company-kind (lambda (_) 'constant)))))
+
+  (defun my/sh-command-start ()
+    "Return the position where the shell command at point starts."
+    (save-excursion
+      (let ((end (point)))
+        (skip-chars-backward "^;&|({`\n")
+        (skip-chars-forward " \t" end)
+        ;; Skip keywords and VAR=value prefixes
+        (while (and (looking-at
+                     (rx (or "if" "then" "elif" "else" "while" "until" "do" "time" "!"
+                             (seq (any alpha "_") (* (any alnum "_")) "="
+                                  (* (not (any " \t\n")))))
+                         (+ (any " \t"))))
+                    (<= (match-end 0) end))
+          (goto-char (match-end 0)))
+        (point))))
+
+  (defun my/sh-argument-capf ()
+    "Complete subcommands, options and other arguments using Bash."
+    (let ((start (my/sh-command-start))
+          (beg (save-excursion (skip-chars-backward "^ \t\n") (point))))
+      (when (and (> beg start)
+                 (not (nth 8 (syntax-ppss)))   ; not in a string or comment
+                 (not (string-search "$" (buffer-substring-no-properties
+                                          beg (point))))
+                 (require 'bash-completion nil t))
+        (let* ((bash-completion-use-separate-processes t)
+               (process (bash-completion--get-process))
+               (comp (bash-completion--parse
+                      start (point) (process-get process 'wordbreaks))))
+          (bash-completion--customize process comp)
+          (list (bash-completion--stub-start comp) (point)
+                (bash-completion--completion-table-with-cache comp process)
+                :exclusive 'no)))))
+
+  (defun my/sh-eglot-env-capf ()
+    "Arguments from Bash first, otherwise Eglot merged with env variables."
+    (cape-wrap-choose
+     #'my/sh-argument-capf
+     (cape-capf-super #'eglot-completion-at-point #'my/sh-env-capf)))
+
+  ;; Sorting: the script's variables first, then environment variables
+
+  (defun my/sh-sort-env-last (cands)
+    "Sort CANDS as usual, but put environment variables last.
+Drop environment variables that the script also defines."
+    (let* ((sort-fn (or (default-value 'corfu-sort-override-function)
+                        corfu-sort-function
+                        #'identity))
+           (envp (lambda (c) (get-text-property 0 'my/sh-env c)))
+           (sorted (funcall sort-fn cands))
+           (vars (seq-remove envp sorted))
+           (env (seq-filter envp sorted)))
+      (append vars
+              (seq-remove (lambda (c) (member c vars)) env))))
+
+  (defun my/sh-setup-capf ()
+    "Use the shell completion above in shell buffers managed by Eglot."
+    (when (derived-mode-p 'sh-base-mode)
+      (if (eglot-managed-p)
+          (progn
+            (add-hook 'completion-at-point-functions #'my/sh-eglot-env-capf -10 t)
+            (setq-local corfu-sort-override-function #'my/sh-sort-env-last))
+        (remove-hook 'completion-at-point-functions #'my/sh-eglot-env-capf t)
+        (kill-local-variable 'corfu-sort-override-function))))
+  :hook ((sh-base-mode . my/sh-setup)
+         (eglot-managed-mode . my/sh-setup-capf)))
+
+;; Used by `my/sh-argument-capf'
+(use-package bash-completion
+  :defer t)
 ;; }}}
 
 ;;;; Diagnostics and formatting {{{
@@ -1694,6 +1851,57 @@ Does nothing outside Sway, where swaymsg would fail or be missing."
                                       (width . 90)
                                       (height . 30)))))
   :hook (compilation-filter . ansi-color-compilation-filter))
+
+;; Terminal, and running code from a buffer in it with gz
+(use-package ghostel
+  :commands (ghostel ghostel-create ghostel-project)
+  :custom
+  (ghostel-module-directory (no-littering-expand-var-file-name "ghostel/"))
+  :preface
+  (defvar my/ghostel-display
+    '(display-buffer-in-side-window (side . right) (window-width . 0.4))
+    "Where the terminal for sent code is shown.")
+
+  (defvar-local my/ghostel-target nil
+    "Terminal buffer that code from this buffer is sent to.")
+
+  (defun my/ghostel-target ()
+    "Return this buffer's terminal, starting one if needed, and show it."
+    (unless (and (buffer-live-p my/ghostel-target)
+                 (process-live-p (get-buffer-process my/ghostel-target)))
+      (setq my/ghostel-target
+            (save-selected-window
+              (ghostel-create (format "*ghostel: %s*" (buffer-name))
+                              my/ghostel-display)))
+      ;; Wait (at most 3 seconds) for the shell's first prompt
+      (with-timeout (3)
+        (while (with-current-buffer my/ghostel-target
+                 (string-blank-p (buffer-string)))
+          (accept-process-output nil 0.05))))
+    (unless (get-buffer-window my/ghostel-target t)
+      (display-buffer my/ghostel-target my/ghostel-display))
+    my/ghostel-target)
+
+  (defun my/ghostel-send (beg end)
+    "Run the code between BEG and END in this buffer's terminal."
+    (interactive "r")
+    (let ((code (string-trim (buffer-substring-no-properties beg end)
+                             "\n+" "[ \t\n]+")))
+      (unless (string-empty-p code)
+        (with-current-buffer (my/ghostel-target)
+          (ghostel-paste-string code)
+          (ghostel-send-key "return")))))
+  :init
+  (evil-define-operator my/evil-ghostel-send (beg end)
+    "Run the text from BEG to END in this buffer's terminal."
+    :move-point nil
+    (my/ghostel-send beg end))
+  (evil-define-key '(normal visual) 'global
+    (kbd "gz") #'my/evil-ghostel-send))
+
+(use-package evil-ghostel
+  :after (ghostel evil)
+  :hook (ghostel-mode . evil-ghostel-mode))
 ;; }}}
 
 ;;;; Config files {{{
@@ -5696,6 +5904,12 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
        (and (derived-mode-p 'org-mode)
             org-element-use-cache)))
    (delq nil (mapcar #'buffer-file-name (buffer-list)))))
+
+(defun my/consult-yasnippet ()
+  "Switch to insert state, then pick and expand a snippet."
+  (interactive)
+  (evil-insert-state)
+  (call-interactively #'consult-yasnippet))
 ;; }}}
 
 ;;;; General {{{
@@ -5712,6 +5926,7 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
   (" l" lsp-hydra/body "LSP")
   (" u" toggle-hydra/body "Toggle")
   (" g" git-hydra/body "git")
+  (" y" snippet-hydra/body  "snippets")
   ;; Exit Emacs (1 window) or window (>1 window)
   (" q" evil-quit-all "Exit Emacs")
   (" Q" my/save-and-close "Save and close window, or Emacs")
@@ -5721,6 +5936,12 @@ Replaces `org-toggle-inline-images', which Org is going to remove."
 (defhydra toggle-plugins (:exit t :idle 1)
   (" u" vundo "undo tree")
   (" s" (progn (split-window-below) (find-file user-init-file)) "edit rc"))
+
+(defhydra snippet-hydra (:exit t)
+  ("y" my/consult-yasnippet "insert")
+  ("n" yas-new-snippet "new")
+  ("e" yas-visit-snippet-file "edit")
+  ("r" yas-reload-all "reload"))
 
 (defhydra indirect-open-hydra (:exit t :idle 1)
   (" b" (clone-indirect-buffer nil t) "open in new buffer")

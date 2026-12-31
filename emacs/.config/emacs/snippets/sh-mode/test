@@ -1,0 +1,5 @@
+# -*- mode: snippet -*-
+# name: test [[ ... ]]
+# key: [[
+# --
+[[ ${1:$$(my/yas-choose '(("-e" "exists") ("-z" "is empty") ("-n" "is not empty")))} $2 ]] $0
