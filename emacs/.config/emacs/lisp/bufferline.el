@@ -1,8 +1,11 @@
-;;; bufferline.el --- One frame-wide bar with a tab per open file -*- lexical-binding: t -*-
+;;; bufferline.el --- A bar per frame with a tab per file opened there -*- lexical-binding: t -*-
 
 ;; Load this from init.el, after the Elpaca bootstrap:
 ;;
 ;;   (load (expand-file-name "bufferline.el" user-emacs-directory))
+;;
+;; Each frame (each emacsclient window) has its own tabs: the files that
+;; have been shown in that frame, in that frame's own order.
 ;;
 ;; Keys (Evil normal state):
 ;;   L / H       next / previous tab
@@ -14,31 +17,47 @@
 
 (require 'tab-bar)
 (require 'seq)
-(require 'cl-lib)
+(require 'frameset)
 
-;;;; Which files have tabs, and in what order
 
-(defvar my/bufferline--counter 0
-  "Position given to the most recently opened file.")
+;;;; Which files have tabs in each frame, and in what order
 
-(defvar-local my/bufferline-index 0
-  "Position of this buffer in the bar.")
-(put 'my/bufferline-index 'permanent-local t)
+(defun my/bufferline-buffers (&optional frame)
+  "Return the open files that belong to FRAME, in tab order."
+  (seq-filter (lambda (buf)
+                (and (buffer-live-p buf) (buffer-file-name buf)))
+              (frame-parameter frame 'my/bufferline)))
 
-(defun my/bufferline-register ()
-  "Give the current buffer a position in the bar."
-  (when (zerop my/bufferline-index)
-    (setq my/bufferline-index (cl-incf my/bufferline--counter))))
+;; Closing a file makes Emacs pick another buffer to show.  This stops it
+;; from picking a file that belongs to a different frame.
+(defun my/bufferline-allowed-p (frame buf)
+  "Return non-nil if Emacs may show BUF by itself in FRAME."
+  (or (not (buffer-file-name buf))
+      (memq buf (my/bufferline-buffers frame))))
 
-(defun my/bufferline-buffers ()
-  "Return file buffers that have been shown in a window, in tab order."
-  (sort (seq-filter (lambda (buf)
-                      (and (buffer-file-name buf)
-                           (buffer-local-value 'buffer-display-time buf)))
-                    (buffer-list))
-        (lambda (a b)
-          (< (buffer-local-value 'my/bufferline-index a)
-             (buffer-local-value 'my/bufferline-index b)))))
+(defun my/bufferline-track (&optional frame)
+  "Give each file shown in FRAME a tab there.
+Do nothing while FRAME's minibuffer is in use, so that files previewed
+by Consult and similar pickers get a tab only once you choose them."
+  (let* ((frame (if (framep frame) frame (selected-frame)))
+         (old (my/bufferline-buffers frame))
+         (new old)
+         (mini (active-minibuffer-window)))
+    (unless (or (frame-parameter frame 'parent-frame) ; skip popups
+                (and mini (eq (window-frame mini) frame)))
+      (dolist (win (window-list frame 'no-mini))
+        (let ((buf (window-buffer win)))
+          (when (and (buffer-file-name buf) (not (memq buf new)))
+            (setq new (append new (list buf))))))
+      (unless (frame-parameter frame 'buffer-predicate)
+        (set-frame-parameter frame 'buffer-predicate
+                             (lambda (buf) (my/bufferline-allowed-p frame buf))))
+      (unless (equal old new)
+        (set-frame-parameter frame 'my/bufferline new)
+        (force-mode-line-update t)))))
+
+;; Buffers can't be saved to disk, so keep them out of saved sessions.
+(add-to-list 'frameset-filter-alist '(my/bufferline . :never))
 
 ;;;; Drawing the bar
 
@@ -53,28 +72,40 @@
           ""))
     ""))
 
+(defun my/bufferline-current ()
+  "Return the buffer focused in the selected frame, ignoring the minibuffer."
+  (let ((win (frame-selected-window)))
+    (when (window-minibuffer-p win)
+      (let ((origin (minibuffer-selected-window)))
+        (setq win (if (and origin (eq (window-frame origin) (selected-frame)))
+                      origin
+                    (frame-first-window)))))
+    (window-buffer win)))
+
 (defun my/bufferline-format ()
-  "Return a tab for each open file."
-  (let ((current (window-buffer (or (minibuffer-selected-window)
-                                    (selected-window)))))
-    (mapcar
-     (lambda (buf)
-       (let* ((focused (eq buf current))
-              (face (if focused 'tab-bar-tab 'tab-bar-tab-inactive))
-              ;; The focused tab needs a different key, or the highlight
-              ;; goes stale.
-              (id (format (if focused "current-%d" "buffer-%d")
-                          (buffer-local-value 'my/bufferline-index buf))))
-         (list (intern id) 'menu-item
-               (concat (propertize " " 'face face)
-                       (my/bufferline-icon buf face)
-                       (propertize (concat (buffer-name buf)
-                                           (if (buffer-modified-p buf) " ●" "")
-                                           " ")
-                                   'face face))
-               (lambda () (interactive) (switch-to-buffer buf))
-               :help (buffer-file-name buf))))
-     (my/bufferline-buffers))))
+  "Return a tab for each file in the selected frame."
+  (my/bufferline-track)
+  (let ((current (my/bufferline-current)))
+    (or
+     (seq-map-indexed
+      (lambda (buf i)
+        (let* ((focused (eq buf current))
+               (face (if focused 'tab-bar-tab 'tab-bar-tab-inactive)))
+          ;; The focused tab needs a different key, or the highlight
+          ;; goes stale.
+          (list (intern (format (if focused "current-%d" "buffer-%d") i))
+                'menu-item
+                (concat (propertize " " 'face face)
+                        (my/bufferline-icon buf face)
+                        (propertize (concat (buffer-name buf)
+                                            (if (buffer-modified-p buf) " ●" "")
+                                            " ")
+                                    'face face))
+                (lambda () (interactive) (switch-to-buffer buf))
+                :help (buffer-file-name buf))))
+      (my/bufferline-buffers))
+     ;; Emacs can drop the bar for good if it is ever empty.
+     '((empty menu-item " " ignore)))))
 
 ;;;; Switching tabs
 
@@ -100,16 +131,13 @@
 
 (defun my/bufferline-move (step)
   "Move the current file's tab STEP places, stopping at the ends."
-  (let* ((bufs (my/bufferline-buffers))
+  (let* ((bufs (copy-sequence (my/bufferline-buffers)))
          (pos (seq-position bufs (current-buffer)))
          (target (and pos (+ pos step))))
     (when (and target (< -1 target (length bufs)))
-      (let ((other (nth target bufs))
-            (index my/bufferline-index))
-        (setq my/bufferline-index
-              (buffer-local-value 'my/bufferline-index other))
-        (with-current-buffer other
-          (setq my/bufferline-index index)))
+      (setf (nth pos bufs) (nth target bufs)
+            (nth target bufs) (current-buffer))
+      (set-frame-parameter nil 'my/bufferline bufs)
       (force-mode-line-update t))))
 
 (defun my/bufferline-move-right ()
@@ -122,13 +150,56 @@
   (interactive)
   (my/bufferline-move -1))
 
+;;;; Several files on one emacsclient command line
+
+(defvar my/bufferline--visited nil
+  "Files opened by the current emacsclient command.
+Emacs visits them last to first, so this ends up in command-line order.")
+
+(defun my/bufferline-server-visit ()
+  "Remember a file opened by emacsclient."
+  (when (buffer-file-name)
+    (push (current-buffer) my/bufferline--visited)))
+
+(defun my/bufferline-server-switch ()
+  "Give every file from the emacsclient command a tab in its frame."
+  (let ((old (my/bufferline-buffers))
+        (visited (seq-uniq my/bufferline--visited #'eq)))
+    (setq my/bufferline--visited nil)
+    (set-frame-parameter nil 'my/bufferline
+                         (append old (seq-difference visited old #'eq)))
+    ;; Add the files to the window's history, so that closing one of
+    ;; them shows another instead of *scratch*.
+    (set-window-prev-buffers
+     nil
+     (append (mapcar (lambda (buf)
+                       (with-current-buffer buf
+                         (list buf (copy-marker (point-min))
+                               (copy-marker (point)))))
+                     (remq (window-buffer) visited))
+             (window-prev-buffers)))
+    (force-mode-line-update t)))
+
+(add-hook 'server-visit-hook #'my/bufferline-server-visit)
+(add-hook 'server-switch-hook #'my/bufferline-server-switch)
+
+;;;; Consult
+
+(defun my/bufferline-buffer-list ()
+  "Return the buffers Consult should list in the selected frame.
+That is every buffer except files that belong to other frames."
+  (seq-filter (lambda (buf) (my/bufferline-allowed-p (selected-frame) buf))
+              (buffer-list)))
+
+;; Remove this to make `consult-buffer' list files from every frame.
+(with-eval-after-load 'consult
+  (setq consult-buffer-list-function #'my/bufferline-buffer-list))
+
 ;;;; Setup
 
-(add-hook 'find-file-hook #'my/bufferline-register)
-(add-hook 'after-save-hook #'my/bufferline-register)
-(dolist (buf (buffer-list))
-  (with-current-buffer buf
-    (when buffer-file-name (my/bufferline-register))))
+(add-hook 'window-buffer-change-functions #'my/bufferline-track)
+(add-hook 'after-save-hook #'my/bufferline-track)
+(mapc #'my/bufferline-track (frame-list))
 
 (setq tab-bar-format '(my/bufferline-format)
       tab-bar-auto-width nil

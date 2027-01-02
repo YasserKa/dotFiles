@@ -277,6 +277,12 @@ The DWIM behaviour of this command is as follows:
   (Man-width nil)
   (Man-notify-method 'bully)            ; the man page takes over the frame
   :preface
+  (defun my/man-osc-links ()
+    "Turn OSC 8 hyperlink escapes into buttons."
+    (require 'ansi-osc)
+    (let ((inhibit-read-only t))
+      (ansi-osc-apply-on-region (point-min) (point-max))))
+
   (defun my/redraw-echo-area ()
     "Repaint stale cells in the echo area."
     (let ((message-log-max nil))
@@ -306,6 +312,7 @@ The DWIM behaviour of this command is as follows:
   ;; override it from evil-collection's own hook instead.
   (add-hook 'evil-collection-setup-hook #'my/man-evil-keys)
   :config
+  (add-hook 'Man-cooked-hook #'my/man-osc-links)
   (when (equal (daemonp) "man")
     (add-hook 'Man-cooked-hook #'my/man-redraw))
   (keymap-set Man-mode-map "q" #'my/man-quit))   ; in Emacs state
@@ -733,6 +740,8 @@ On an Org list item, paste as a new item."
 (use-package modus-themes
   :ensure nil
   :no-require t
+  :custom
+  (modus-vivendi-tinted-palette-overrides '((bg-hl-line "#1d2235"))) ;; Make hl-line fainter
   :preface
   (defun my/toggle-theme ()
     "Switch between the light and the dark theme."
@@ -751,8 +760,10 @@ On an Org list item, paste as a new item."
           (bg-prose-code bg-dim)
           (fg-prose-verbatim green-cooler)
           (bg-prose-verbatim bg-dim)))
-  ;; The "man" daemon, for reading man pages, is dark
-  (load-theme (if (equal (daemonp) "man") 'modus-vivendi-tinted 'modus-operandi-tinted)
+  ;; Set dark theme for specific daemons
+  (load-theme (if (member (daemonp) '("man" "default"))
+                  'modus-vivendi-tinted
+                'modus-operandi-tinted)
               :no-confirm))
 
 ;; If icons are missing, run M-x nerd-icons-install-fonts once
@@ -961,14 +972,37 @@ value without prompting."
                                            "  " (cadr c))
                                    (car c)))
                            choices)))
-        (cdr (assoc (completing-read "Choose: " table nil t) table)))))))
+        (cdr (assoc (completing-read "Choose: " table nil t) table))))))
+
+  (defun my/yas-store-selection ()
+    "Cut the visual selection, keep it for the next snippet, and start inserting."
+    (interactive)
+    (let ((beg (region-beginning))
+          (end (region-end)))
+      ;; With V, leave the final newline in the buffer.
+      (when (and (eq (evil-visual-type) 'line)
+                 (eq (char-before end) ?\n))
+        (setq end (1- end)))
+      (setq yas-selected-text (delete-and-extract-region beg end))
+      (evil-insert-state)
+      (goto-char beg)))
+
+  (defun my/yas-clear-selection (&rest _)
+    "Forget the stored selection, once a snippet has used it."
+    (setq yas-selected-text nil))
+
+  (advice-add 'yas-expand-snippet :after #'my/yas-clear-selection)
+  ;; TAB on a selection: cut it, then expand a snippet around it
+  (evil-define-key 'visual 'yas-minor-mode
+    (kbd "TAB")   #'my/yas-store-selection
+    (kbd "<tab>") #'my/yas-store-selection))
+
+(use-package yasnippet-snippets
+  :after yasnippet)
 
 ;; Pick a snippet with a preview
 (use-package consult-yasnippet
   :defer t)
-
-(use-package yasnippet-snippets
-  :after yasnippet)
 
 (use-package yasnippet-capf
   :after (cape yasnippet)
@@ -1032,7 +1066,23 @@ value without prompting."
   ;; Show xref results (definitions, references) with consult
   (setq xref-show-xrefs-function #'consult-xref
         xref-show-definitions-function #'consult-xref
-        consult-narrow-key "<"))
+        consult-narrow-key "<")
+
+  (defvar my/consult-source-file-buffer
+    (list :name     "File Buffer"
+          :narrow   ?b
+          :category 'buffer
+          :face     'consult-buffer
+          :history  'buffer-name-history
+          :state    #'consult--buffer-state
+          :default  t
+          :items    (lambda ()
+                      (consult--buffer-query :sort 'visibility
+                                             :predicate #'buffer-file-name
+                                             :as #'buffer-name))))
+
+  ;; consult-buffer lists only buffers visiting files
+  (setq consult-buffer-sources '(my/consult-source-file-buffer)))
 
 ;; Actions on the thing at point or the selected candidate
 (use-package embark
@@ -1350,11 +1400,6 @@ and (char-before (1- (point))) is the char before it."
   (define-key evil-normal-state-map (kbd "[f") #'my/prev-function-start)
   (define-key evil-normal-state-map (kbd "]F") #'my/next-function-end)
   (define-key evil-normal-state-map (kbd "[F") #'my/prev-function-end))
-
-;; Python scripts run with "#!/usr/bin/env -S uv run --script"
-(use-package python
-  :ensure nil
-  :init (add-to-list 'interpreter-mode-alist '("uv" . python-mode)))
 ;; }}}
 
 ;;;; Projects {{{
@@ -1398,74 +1443,17 @@ and (char-before (1- (point))) is the char before it."
     "Prune local symbols from the symbol list in ARGS, for imenu."
     (list (my/eglot-prune-locals (car args))))
 
-  (defun my/eglot-add-parens (capf)
-    "Wrap CAPF's exit function to insert parens after Python callables."
-    (if (not (and (consp capf) (derived-mode-p 'python-base-mode)))
-        capf
-      (let* ((plist (nthcdr 3 capf))
-             (exit (plist-get plist :exit-function))
-             (kind-fn (plist-get plist :company-kind)))
-        (append
-         (list (nth 0 capf) (nth 1 capf) (nth 2 capf)
-               :exit-function
-               (lambda (cand status)
-                 (let ((kind (and kind-fn (funcall kind-fn cand))))
-                   (when exit (funcall exit cand status))
-                   (when (and (eq status 'finished)
-                              (memq kind '(function method))
-                              (not (eq (char-after) ?\())
-                              (not (memq (char-before) '(?\( ?\))))
-                              (not (save-excursion
-                                     (beginning-of-line)
-                                     (looking-at-p
-                                      "\\s-*\\(from\\|import\\)\\_>"))))
-                     (insert "()")
-                     (backward-char)))))
-         plist))))
-
-  ;; basedpyright checks open files only, or the whole project
-  (defvar my/eglot-workspace-diagnostics nil
-    "Non-nil means basedpyright checks the whole project.")
-
-  (defun my/eglot-python-config (&optional _server)
-    "Return the basedpyright settings."
-    `(:basedpyright
-      (:analysis
-       (:typeCheckingMode "standard"
-                          :diagnosticMode ,(if my/eglot-workspace-diagnostics "workspace" "openFilesOnly")
-                          :diagnosticSeverityOverrides (:reportUnusedImport "none"
-                                                                            :reportUnusedVariable "none")))))
-
-  (defun my/eglot-bash-config (_server)
-    "Settings for bash-language-server."
-    '(:bashIde
-      (:shellcheckArguments
-       ["--enable=check-unassigned-uppercase,deprecate-which,add-default-case,avoid-nullary-conditions"]
-       :includeAllWorkspaceSymbols t
-       :shfmt (:caseIndent t
-                           :spaceRedirects t))))
+  ;; Each language block adds a function returning its server's settings
+  (defvar my/eglot-workspace-config-functions nil
+    "Functions that return settings for `eglot-workspace-configuration'.
+Each takes the server. Language blocks add theirs with `add-hook'.")
 
   (defun my/eglot-workspace-config (server)
-    "Combined workspace configuration for all Eglot servers."
-    (append (my/eglot-python-config server)
-            (my/eglot-bash-config server)))
+    "Join the settings of all `my/eglot-workspace-config-functions'."
+    (apply #'append (mapcar (lambda (fn) (funcall fn server))
+                            my/eglot-workspace-config-functions)))
 
-  (defun my/bash-eglot-ensure ()
-    "Start Eglot for sh/bash, but not zsh, fish, etc."
-    (when (or (derived-mode-p 'bash-ts-mode)
-              (memq sh-shell '(sh bash)))
-      (eglot-ensure)))
-
-  (defun my/eglot-toggle-workspace-diagnostics ()
-    "Switch basedpyright between checking open files and the whole project."
-    (interactive)
-    (setq my/eglot-workspace-diagnostics (not my/eglot-workspace-diagnostics))
-    (eglot-signal-didChangeConfiguration (eglot-current-server))
-    (message "basedpyright checks %s"
-             (if my/eglot-workspace-diagnostics "the whole project" "open files only")))
-  :hook (((python-mode python-ts-mode) . eglot-ensure)
-         (sh-base-mode . my/bash-eglot-ensure)
-         (before-save . my/eglot-format-on-save))
+  :hook (before-save . my/eglot-format-on-save)
   :custom
   (eglot-sync-connect nil)              ; don't block while the server starts
   (eglot-max-file-watches nil)
@@ -1480,6 +1468,9 @@ and (char-before (1- (point))) is the char before it."
   (remove-hook 'eldoc-display-functions 'eldoc-display-in-echo-area)
   (setq-default eglot-workspace-configuration #'my/eglot-workspace-config)
   :config
+  (custom-set-faces
+   '(eglot-highlight-symbol-face
+     ((t (:inherit highlight :underline unspecified :weight unspecified)))))
   (add-to-list 'eglot-stay-out-of 'flymake) ; Flycheck reports instead
 
   ;; Don't let Eglot watch, or basedpyright index, the whole home directory
@@ -1494,31 +1485,15 @@ and (char-before (1- (point))) is the char before it."
       (cl-call-next-method)))
 
   (setq refactor-indicator "💡"
-        refactor-indications '(eldoc-hint nearby))
-
-  (set-face-attribute 'eglot-highlight-symbol-face nil
-                      :inherit 'highlight
-                      :underline 'unspecified
-                      :weight 'unspecified)
+        refactor-indications '(eldoc-hint nearby)
+        )
 
   ;; Only top-level symbols in imenu, not each function's locals
   (advice-add 'eglot--imenu-DocumentSymbol :filter-args #'my/eglot-prune-locals-args)
-  (advice-add 'eglot-completion-at-point :filter-return #'my/eglot-add-parens)
 
   (with-eval-after-load 'doom-modeline
     (setq doom-modeline-eglot-mode-line-format
-          (remq 'eglot-mode-line-progress doom-modeline-eglot-mode-line-format)))
-
-  ;; Python: basedpyright and ruff together, through rass
-  ;; (for basedpyright alone: ("basedpyright-langserver" "--stdio"))
-  (add-to-list 'eglot-server-programs
-               '((python-mode python-ts-mode)
-                 . ("rass" "--" "basedpyright-langserver" "--stdio"
-                    "--" "ruff" "server"
-                    :initializationOptions
-                    (:settings (:fixAll :json-false
-                                        :organizeImports :json-false
-                                        :lint (:ignore ["F821"])))))))
+          (remq 'eglot-mode-line-progress doom-modeline-eglot-mode-line-format))))
 
 ;; Documentation in a child frame: K in normal state, and while inserting
 (use-package eldoc-box
@@ -1579,6 +1554,88 @@ and (char-before (1- (point))) is the char before it."
   :after yasnippet
   :bind (("C-c d" . docgen)
          ("C-c D" . docgen-file)))
+;; }}}
+
+;;;; Python {{{
+;; Python scripts run with "#!/usr/bin/env -S uv run --script" open in Python mode
+(use-package python
+  :ensure nil
+  :preface
+  ;; basedpyright checks open files only, or the whole project
+  (defvar my/eglot-workspace-diagnostics nil
+    "Non-nil means basedpyright checks the whole project.")
+
+  (defun my/eglot-python-config (&optional _server)
+    "Return the basedpyright settings."
+    `(:basedpyright
+      (:analysis
+       (:typeCheckingMode "standard"
+                          :diagnosticMode ,(if my/eglot-workspace-diagnostics "workspace" "openFilesOnly")
+                          :diagnosticSeverityOverrides (:reportUnusedImport "none"
+                                                                            :reportUnusedVariable "none")))))
+
+  (defun my/eglot-toggle-workspace-diagnostics ()
+    "Switch basedpyright between checking open files and the whole project."
+    (interactive)
+    (setq my/eglot-workspace-diagnostics (not my/eglot-workspace-diagnostics))
+    (eglot-signal-didChangeConfiguration (eglot-current-server))
+    (message "basedpyright checks %s"
+             (if my/eglot-workspace-diagnostics "the whole project" "open files only")))
+
+  (defun my/eglot-add-parens (capf)
+    "Wrap CAPF's exit function to insert parens after Python callables."
+    (if (not (and (consp capf) (derived-mode-p 'python-base-mode)))
+        capf
+      (let* ((plist (nthcdr 3 capf))
+             (exit (plist-get plist :exit-function))
+             (kind-fn (plist-get plist :company-kind)))
+        (append
+         (list (nth 0 capf) (nth 1 capf) (nth 2 capf)
+               :exit-function
+               (lambda (cand status)
+                 (let ((kind (and kind-fn (funcall kind-fn cand))))
+                   (when exit (funcall exit cand status))
+                   (when (and (eq status 'finished)
+                              (memq kind '(function method))
+                              (not (eq (char-after) ?\())
+                              (not (memq (char-before) '(?\( ?\))))
+                              (not (save-excursion
+                                     (beginning-of-line)
+                                     (looking-at-p
+                                      "\\s-*\\(from\\|import\\)\\_>"))))
+                     (insert "()")
+                     (backward-char)))))
+         plist))))
+
+  ;; basedpyright's semantic tokens override python-ts-mode's colours
+  ;; (`import' looks the same as module names), so turn them off
+  (defun my/python-no-semantic-tokens ()
+    "Turn off Eglot's semantic token highlighting in Python buffers."
+    (when (derived-mode-p 'python-base-mode)
+      (eglot-semantic-tokens-mode -1)))
+  :hook (((python-mode python-ts-mode) . eglot-ensure)
+         (eglot-managed-mode . my/python-no-semantic-tokens))
+  :init
+  (add-to-list 'interpreter-mode-alist '("uv" . python-mode))
+  (add-hook 'my/eglot-workspace-config-functions #'my/eglot-python-config)
+  (add-to-list 'auto-mode-alist '("/uv\\.lock\\'" . toml-ts-mode))
+  (with-eval-after-load 'eglot
+    (advice-add 'eglot-completion-at-point :filter-return #'my/eglot-add-parens)
+
+    ;; Python: basedpyright and ruff together, through rass
+    ;; (for basedpyright alone: ("basedpyright-langserver" "--stdio"))
+    (add-to-list 'eglot-server-programs
+                 '((python-mode python-ts-mode)
+                   . ("rass" "--" "basedpyright-langserver" "--stdio"
+                      "--" "ruff" "server"
+                      :initializationOptions
+                      (:settings (:fixAll :json-false
+                                          :organizeImports :json-false
+                                          :lint (:ignore ["F821"])))))))
+  ;; Sort imports, then format, both with Ruff (apheleia's default is Black)
+  (with-eval-after-load 'apheleia
+    (setf (alist-get 'python-mode apheleia-mode-alist) '(ruff-isort ruff)
+          (alist-get 'python-ts-mode apheleia-mode-alist) '(ruff-isort ruff))))
 ;; }}}
 
 ;;;; Shell scripts {{{
@@ -1681,8 +1738,26 @@ Drop environment variables that the script also defines."
             (setq-local corfu-sort-override-function #'my/sh-sort-env-last))
         (remove-hook 'completion-at-point-functions #'my/sh-eglot-env-capf t)
         (kill-local-variable 'corfu-sort-override-function))))
+
+  (defun my/eglot-bash-config (_server)
+    "Settings for bash-language-server."
+    '(:bashIde
+      (:shellcheckArguments
+       ["--enable=check-unassigned-uppercase,deprecate-which,add-default-case,avoid-nullary-conditions"]
+       :includeAllWorkspaceSymbols t
+       :shfmt (:caseIndent t
+                           :spaceRedirects t))))
+
+  (defun my/bash-eglot-ensure ()
+    "Start Eglot for sh/bash, but not zsh, fish, etc."
+    (when (or (derived-mode-p 'bash-ts-mode)
+              (memq sh-shell '(sh bash)))
+      (eglot-ensure)))
   :hook ((sh-base-mode . my/sh-setup)
-         (eglot-managed-mode . my/sh-setup-capf)))
+         (sh-base-mode . my/bash-eglot-ensure)
+         (eglot-managed-mode . my/sh-setup-capf))
+  :init
+  (add-hook 'my/eglot-workspace-config-functions #'my/eglot-bash-config))
 
 ;; Used by `my/sh-argument-capf'
 (use-package bash-completion
@@ -1726,11 +1801,7 @@ Drop environment variables that the script also defines."
 
 ;; Format on save in every language apheleia has a formatter for
 (use-package apheleia
-  :config
-  ;; Python: sort imports, then format, both with Ruff (default is Black)
-  (setf (alist-get 'python-mode apheleia-mode-alist) '(ruff-isort ruff)
-        (alist-get 'python-ts-mode apheleia-mode-alist) '(ruff-isort ruff))
-  (apheleia-global-mode 1))
+  :config (apheleia-global-mode 1))
 ;; }}}
 
 ;;;; Navigation {{{
@@ -1910,69 +1981,9 @@ Does nothing outside Sway, where swaymsg would fail or be missing."
   :mode "s[xw]hkdrc")
 
 ;; kitty.conf and the other files in kitty's folder
-(use-package emacs
-  :ensure nil
-  :preface
-  (defvar kitty-conf-mode-syntax-table
-    (let ((st (make-syntax-table)))
-      (modify-syntax-entry ?_ "_" st)
-      (modify-syntax-entry ?\" "." st)
-      (modify-syntax-entry ?\n ">" st)
-      st))
+(use-package dotfile-modes
+  :ensure nil)
 
-  (defvar kitty-conf-font-lock-keywords
-    '(("^[ \t]*\\(\\(?:glob\\|env\\|gen\\)?include\\)\\_>[ \t]+\\(.*\\)"
-       (1 font-lock-preprocessor-face) (2 font-lock-string-face))
-      ("^[ \t]*\\(map\\|mouse_map\\)[ \t]+\\(?:--[^ \t\n]+[ \t]+\\)*\\([^ \t\n]+\\)\\(?:[ \t]+\\([^ \t\n]+\\)\\)?"
-       (1 font-lock-keyword-face) (2 font-lock-constant-face)
-       (3 font-lock-function-name-face nil t))
-      ("^[ \t]*\\([a-z][a-z0-9_]*\\)\\_>" 1 font-lock-variable-name-face)
-      ("[ \t]\\(#[[:xdigit:]]\\{3,12\\}\\)\\_>" 1 font-lock-constant-face)
-      ("[ \t]\\(yes\\|no\\|none\\|auto\\)\\_>" 1 font-lock-builtin-face)
-      ("[ \t]\\(-?[0-9]+\\(?:\\.[0-9]+\\)?\\)\\_>" 1 font-lock-constant-face)))
-
-  (define-derived-mode kitty-conf-mode prog-mode "Kitty"
-    "Major mode for kitty terminal configuration files."
-    (setq-local comment-start "# ")
-    (setq-local comment-start-skip "#+[ \t]*")
-    ;; In kitty, # starts a comment only at the beginning of a line.
-    (setq-local syntax-propertize-function
-                (syntax-propertize-rules ("^[ \t]*\\(#\\)" (1 "<"))))
-    (setq-local font-lock-defaults '(kitty-conf-font-lock-keywords)))
-  :init
-  (add-to-list 'auto-mode-alist '("/kitty/.*\\.conf\\'" . kitty-conf-mode))
-  (add-to-list 'auto-mode-alist '("/kitty\\.conf\\'" . kitty-conf-mode)))
-
-;; ~/.mbsyncrc (isync)
-(use-package emacs
-  :ensure nil
-  :preface
-  (defvar mbsync-font-lock-keywords
-    `((,(concat "^[ \t]*\\("
-                (regexp-opt '("IMAPAccount" "IMAPStore" "MaildirStore"
-                              "Channel" "Group"))
-                "\\)\\_>[ \t]*\\(.*\\)")
-       (1 font-lock-keyword-face)
-       (2 font-lock-function-name-face))
-      ("^[ \t]*\\([[:alpha:]][[:alnum:]]*\\)" (1 font-lock-variable-name-face))
-      (":[^:\" \t\n]+:" . font-lock-type-face)
-      ("\\_<\\(?:yes\\|no\\|None\\|Both\\|Near\\|Far\\|All\\|Sync\\|Pull\\|Push\\|New\\|STARTTLS\\|IMAPS\\|Verbatim\\|Maildir\\+\\+\\|Legacy\\)\\(?:[ \t]\\|$\\)"
-       . font-lock-constant-face)
-      ("\\_<[0-9]+[kKmM]?[bB]?\\_>" . font-lock-constant-face)))
-
-  (define-derived-mode mbsync-mode prog-mode "mbsync"
-    "Major mode for editing mbsync/isync configuration files."
-    (modify-syntax-entry ?\" "\"")
-    (modify-syntax-entry ?\\ "\\")
-    (modify-syntax-entry ?\n ">")
-    ;; Only a # at the start of a line begins a comment.
-    (setq-local syntax-propertize-function
-                (syntax-propertize-rules ("^[ \t]*\\(#\\)" (1 "<"))))
-    (setq-local comment-start "# "
-                comment-start-skip "#+[ \t]*"
-                font-lock-defaults '(mbsync-font-lock-keywords nil t)))
-  :init
-  (add-to-list 'auto-mode-alist '("\\(?:mbsyncrc\\|isyncrc\\)\\'" . mbsync-mode)))
 ;; }}}
 ;; }}}
 

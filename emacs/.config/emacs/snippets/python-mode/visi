@@ -1,0 +1,7 @@
+# -*- mode: snippet -*-
+# name: Use visidata
+# key: visi
+# expand-env: ((yas-indent-line 'fixed))
+# --
+import visidata
+visidata.vd.view_pandas($1)

@@ -1,0 +1,8 @@
+# -*- mode: snippet -*-
+# name: Enum object
+# key: enum
+# expand-env: ((yas-indent-line 'fixed))
+# --
+class ${1:className}(Enum):
+    ${2:att_1} = ${3:value_1}
+    ${4:att_2} = ${5:value_2}

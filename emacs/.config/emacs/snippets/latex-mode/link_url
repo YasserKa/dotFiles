@@ -1,0 +1,5 @@
+# -*- mode: snippet -*-
+# name: HTML link
+# key: link_url
+# --
+<a href="`yas-selected-text`">$1</a>$0

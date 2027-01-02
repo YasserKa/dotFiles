@@ -1,0 +1,5 @@
+# -*- mode: snippet -*-
+# name: Italic
+# key: it
+# --
+\textit{`yas-selected-text`$1}$0

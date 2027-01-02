@@ -560,7 +560,8 @@ emacsclient() {
 
 	# If server isn't running, run it
 	if ! command emacsclient --socket-name="$SOCKET_NAME" -a false -e 't' >/dev/null 2>&1; then
-		emacs --bg-daemon="$SOCKET_NAME"
+		# COLORTERM is needed to have correct colors in tmux
+		COLORTERM=truecolor emacs --bg-daemon="$SOCKET_NAME"
 		wait
 	fi
 	command emacsclient "${ARGS[@]}"

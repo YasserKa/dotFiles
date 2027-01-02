@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# Open files using Emacs daemon
+#######################################
+# If directories doesn't exist, create them after accepting a prompt
+# Arguments:
+#   $1: file path
+#######################################
+
+main() {
+	local -r FILE_PATH="$1"
+
+	# Extract directory path from the file path
+	local DIR_PATH
+
+	DIR_PATH="$(dirname "$FILE_PATH")"
+
+	# Check if the directory exists, if not, create it after accepting a prompt
+	if [[ ! -d "$DIR_PATH" ]]; then
+
+		local -r QUESTION=" $DIR_PATH path doesn't exist, create it? (y/n) "
+		if [[ -n "$BASH" ]]; then
+			read -rp "$QUESTION" CHOICE
+		elif [[ -n "$ZSH_NAME" ]]; then
+			read -rq "CHOICE?$QUESTION"
+		fi
+
+		[[ "$CHOICE" != "y" ]] && return 0
+
+		mkdir -p "$DIR_PATH"
+	fi
+
+	command emacsclient --tty --socket-name="$EMACS_DEFAULT_SOCKET" -- "$@"
+}
+
+main "$@"
